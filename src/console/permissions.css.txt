@@ -1,0 +1,324 @@
+/* 마당 콘솔 — 권한과 승인. Load after app.css; reuses its tokens. */
+
+.pane-permissions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* Pending approvals come first, ahead of questions. The PC's permission keeps its place below the message box. */
+.pane-approvals { order: -1; }
+
+.pane-permissions > h2.perm-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 0;
+}
+/* The first row below names itself. */
+#permissions > h2.perm-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.perm-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--ask);
+  color: var(--bg);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- pending approval cards ---------- */
+
+.perm-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.perm-pending:empty { display: none; }
+
+.perm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px 16px;
+  background: var(--ask-soft);
+  border: 1px solid var(--ask-line);
+  border-left: 4px solid var(--ask);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+}
+.perm-card[data-kind="delete"],
+.perm-card[data-kind="deploy"],
+.perm-card[data-kind="push"] { border-left-color: var(--danger); }
+/* Runner requests come from the agent mid-task, so they look unlike Madang's own approvals. */
+.perm-card[data-kind="tool"] {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  border-left: 4px double var(--ink-2);
+}
+.perm-card-tag {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink-2);
+  margin-right: auto;
+}
+.perm-log > li[data-kind="tool"] .perm-kind::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border: 2px solid var(--ink-2);
+  border-radius: 2px;
+  vertical-align: 1px;
+}
+
+.perm-card header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+}
+.perm-card .perm-kind {
+  font-size: 16px;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+.perm-timer {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ask);
+  font-variant-numeric: tabular-nums;
+}
+.perm-card.is-urgent .perm-timer { color: var(--danger); }
+.perm-card.is-gone { opacity: .6; }
+.perm-card.is-gone .perm-timer { color: var(--ink-3); }
+
+.perm-summary {
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--ink);
+  white-space: pre-wrap;
+}
+
+.perm-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.perm-facts dt {
+  color: var(--ink-3);
+  font-weight: 600;
+}
+.perm-facts dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--ink-2);
+}
+.perm-facts code {
+  display: inline-block;
+  max-width: 100%;
+  background: var(--surface);
+  white-space: pre-wrap;
+}
+
+.perm-fine {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.perm-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+.perm-actions button { flex: 1; }
+.perm-actions button.primary { flex: 2; }
+
+/* ---------- the PC's permission ---------- */
+
+.perm-box {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  min-width: 0;
+}
+.perm-box p { margin: 0; overflow-wrap: anywhere; }
+.perm-pc { display: grid; gap: 4px; min-width: 0; }
+.perm-now { line-height: 1.3; }
+.perm-label { margin-right: 4px; font-size: 12px; font-weight: 600; color: var(--ink-3); }
+.perm-name { font-size: 15px; font-weight: 700; }
+.perm-meaning { font-size: 14px; line-height: 1.5; }
+.perm-device { font-size: 13px; font-weight: 650; line-height: 1.5; color: var(--ask); }
+.perm-where, .perm-dot { font-size: 13px; line-height: 1.5; color: var(--ink-3); }
+.perm-where a { color: var(--accent); }
+
+/* A room without a project: the way to the agents of a PC. */
+.perm-join { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.perm-join > p { flex: 1 1 24ch; font-size: 14px; line-height: 1.5; }
+
+/* ---------- approval history ---------- */
+
+.perm-history { border-top: 1px solid var(--line); min-width: 0; }
+.perm-history > summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding-right: 24px;
+  position: relative;
+  list-style: none;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink-2);
+  -webkit-user-select: none;
+  user-select: none;
+}
+.perm-history > summary::-webkit-details-marker { display: none; }
+.perm-history > summary::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid var(--ink-3);
+  border-bottom: 2px solid var(--ink-3);
+  transform: translateY(-70%) rotate(45deg);
+  transition: transform .15s;
+}
+.perm-history[open] > summary::after { transform: translateY(-30%) rotate(-135deg); }
+.perm-history > summary:hover { color: var(--ink); }
+.perm-log-count {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.perm-log {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--line);
+  max-height: 50vh;
+  overflow: auto;
+}
+.perm-log > li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.perm-log > li:first-child { border-top: 0; }
+
+.perm-log-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+}
+.perm-log .perm-kind {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.perm-state {
+  font-size: 13px;
+  font-weight: 600;
+}
+.perm-state[data-tone="wait"] { color: var(--ask); }
+.perm-state[data-tone="ok"] { color: var(--accent); }
+.perm-state[data-tone="off"] { color: var(--ink-3); }
+
+.perm-log-summary {
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+.perm-log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.perm-log-meta code { font-size: 12px; }
+
+/* ---------- wider screens ---------- */
+
+@media (min-width: 600px) {
+  .perm-actions { justify-content: flex-end; }
+  .perm-actions button { flex: 0 0 auto; min-width: 96px; }
+  .perm-actions button.primary { flex: 0 0 auto; min-width: 140px; }
+}
+
+/* The ids outrank app.css's `.layout:has(> #inbox:not([hidden]))` rule. */
+@media (min-width: 960px) {
+  .pane-permissions { grid-area: perm; }
+  .pane-approvals { grid-area: approvals; order: 0; }
+  #app .layout:has(> #permissions:not([hidden])) {
+    grid-template-areas:
+      "compose history"
+      "perm history";
+    grid-template-rows: auto 1fr;
+  }
+  #app .layout:has(> #permissions:not([hidden])):has(> #inbox:not([hidden])) {
+    grid-template-areas:
+      "questions history"
+      "compose history"
+      "perm history";
+    grid-template-rows: auto auto 1fr;
+  }
+  #app .layout:has(> #approvals:not([hidden])) {
+    grid-template-areas:
+      "approvals history"
+      "compose history"
+      "perm history";
+    grid-template-rows: auto auto 1fr;
+  }
+  #app .layout:has(> #approvals:not([hidden])):has(> #inbox:not([hidden])) {
+    grid-template-areas:
+      "approvals history"
+      "questions history"
+      "compose history"
+      "perm history";
+    grid-template-rows: auto auto auto 1fr;
+  }
+}
+
+@media (forced-colors: active) {
+  .perm-card, .perm-box { border: 1px solid CanvasText; }
+}

@@ -1,0 +1,107 @@
+// Reads the page's two answers, the room list and the open room, every few seconds. Everything about reading lives here: cancelling,
+// the kept answers and their marks, the pace, and whether an answer still belongs to the room that is open.
+//
+// getSelection() -> { signedIn, busy, list, job, path, revision, gone }: the open room as it is now. list asks for the rooms, path for the
+//   room's snapshot, revision is that of the snapshot on screen (null without one), gone tells that the room was deleted from this page.
+// lacks(result) tells that a list has to be asked for again, because it leaves out the room to show.
+// renderRooms(result) shows the list and may choose another room. What it returns goes to renderRoom.
+// changeable(next, kept) -> the ids of older messages the page goes on showing beside next, whose state can have changed with it.
+// renderRoom(next, { kept, sameRoom, questionId }) shows the open room. next.old: those older messages as they are now.
+function createReader({ request, getSelection, isHidden, begin, lacks, renderRooms, noteProject, changeable, renderRoom, failed,
+  setTimer = (run, ms) => setTimeout(run, ms), clearTimer = id => clearTimeout(id) }) {
+  let reading = null, timer = 0;
+
+  // An answer comes with a mark. Sent back with the next request, it lets the server say that the last answer still holds, which costs
+  // it next to nothing. A refresh asked for by hand gets everything.
+  const lastAnswers = new Map();
+  async function ask(path, token, all, roomMark) {
+    const last = all ? undefined : lastAnswers.get(path);
+    const query = last ? (path.includes('?') ? '&' : '?') + 'since=' + encodeURIComponent(last.mark)
+      + (roomMark ? '&roomSince=' + encodeURIComponent(roomMark) : '') : '';
+    const next = await request(path + query, null, token);
+    // The caller discards a replaced reader's answer. Leave the newer reader's cache alone too.
+    if (reading !== token) return next;
+    // What the workers did on the PC meanwhile is not stored, so it comes along even then.
+    if (last && next.same) return { ...structuredClone(last), same: true, ...(next.activity && { activity: next.activity }),
+      ...(roomMark && next.roomSame === true && { roomSame: true }) };
+    lastAnswers.delete(path);
+    if (next.mark) lastAnswers.set(path, structuredClone(next));
+    // The list and the rooms looked at last.
+    if (lastAnswers.size > 6) lastAnswers.delete(lastAnswers.keys().next().value);
+    return next;
+  }
+
+  function stop() {
+    clearTimer(timer);
+    reading?.abort();
+    reading = null;
+  }
+
+  // While workers write, every answer is read anew on the server, which has a daily limit. A page nobody has touched for a
+  // while asks less often, and at once when it is touched again.
+  let touched = Date.now();
+  const RESTING = 60000, LEFT_OPEN = 600000;
+  function schedule() {
+    clearTimer(timer);
+    const still = Date.now() - touched;
+    const { signedIn, busy } = getSelection();
+    if (signedIn && !busy && !isHidden()) timer = setTimer(() => refresh(), still < RESTING ? 6000 : still < LEFT_OPEN ? 15000 : 60000);
+  }
+  function touch() {
+    const still = Date.now() - touched;
+    touched = Date.now();
+    if (still >= RESTING && !reading) refresh();
+  }
+  // The tab was hidden or brought back.
+  function lookAgain() {
+    touched = Date.now();
+    if (isHidden()) stop();
+    else refresh();
+  }
+
+  // Only the latest reader may update the view, including on errors or logout.
+  async function refresh(manual = false, questionId = null) {
+    const { signedIn, busy, list, job: requestedJob, path: before } = getSelection();
+    if (!signedIn || busy || (!manual && isHidden())) return;
+    stop();
+    const token = reading = new AbortController();
+    begin(manual);
+    try {
+      const saved = !manual && lastAnswers.get(before);
+      // A busy worker's activity may change without a write. Always ask for its room separately.
+      const workers = saved?.participants?.dotWorkers;
+      const quiet = Array.isArray(workers) && !workers.some(w => w.state === 'busy');
+      let result = await ask(list, token, manual, quiet && saved.mark);
+      if (reading === token && lacks(result)) result = await ask(getSelection().list, token, manual);
+      if (reading !== token) return;
+      const kept = renderRooms(result);
+      const { job, path } = getSelection();
+      if (!job) return;
+      const next = quiet && result.roomSame && before === path ? { ...structuredClone(saved), same: true } : await ask(path, token, manual);
+      if (reading !== token || getSelection().gone) return;
+      noteProject(next);
+      const { job: open, revision } = getSelection();
+      if (next.job !== open || !Number.isSafeInteger(next.revision) || (revision !== null && next.revision < revision))
+        throw new Error('Invalid room snapshot');
+      const old = next.same ? [] : changeable(next, kept);
+      if (old.length) {
+        // Until they are read the answer counts as not come.
+        const answer = lastAnswers.get(path);
+        lastAnswers.delete(path);
+        next.old = (await request('room-older?job=' + encodeURIComponent(open) + '&ids=' + old, null, token)).messages;
+        if (reading !== token) return;
+        if (answer) lastAnswers.set(path, answer);
+      }
+      renderRoom(next, { kept, sameRoom: open === requestedJob, questionId });
+    } catch (err) {
+      if (reading === token) failed(err);
+    } finally {
+      if (reading === token) {
+        reading = null;
+        schedule();
+      }
+    }
+  }
+
+  return { refresh, stop, schedule, touch, lookAgain, clear() { stop(); lastAnswers.clear(); } };
+}

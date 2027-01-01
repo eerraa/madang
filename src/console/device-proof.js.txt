@@ -1,0 +1,117 @@
+// The one door through which the page asks the server. It signs every request with the key of this browser (../device-proof.ts has the wire
+// format) and waits for no answer longer than LIMIT.
+(() => {
+  'use strict';
+  const algorithm = { name: 'ECDSA', namedCurve: 'P-256' };
+  const signing = { name: 'ECDSA', hash: 'SHA-256' };
+  const store = 'keys';
+  let pending;
+
+  function openDatabase() {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open('madang-device', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore(store);
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => db.close();
+        resolve(db);
+      };
+    });
+  }
+
+  // WebKit can close an idle transaction on an await. Generate keys outside
+  // the transaction, then check again and add synchronously in one read/write
+  // transaction. Concurrent tabs all get the first committed key pair.
+  function readOrCreate(db, candidate) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(store, candidate ? 'readwrite' : 'readonly');
+      const keys = tx.objectStore(store);
+      const get = keys.get('owner');
+      let pair;
+      tx.oncomplete = () => resolve(pair);
+      tx.onabort = () => reject(tx.error);
+      get.onsuccess = () => {
+        pair = get.result;
+        if (pair === undefined && candidate) {
+          pair = candidate;
+          try { keys.add(pair, 'owner'); }
+          catch (error) { tx.abort(); reject(error); }
+        }
+      };
+    });
+  }
+
+  function encode(bytes) {
+    return btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  async function loadKey() {
+    if (!window.isSecureContext || !crypto.subtle) throw new Error('device_unavailable');
+    const db = await openDatabase();
+    let pair;
+    try {
+      pair = await readOrCreate(db);
+      if (pair === undefined) {
+        const candidate = await crypto.subtle.generateKey(algorithm, false, ['sign', 'verify']);
+        pair = await readOrCreate(db, candidate);
+      }
+    } finally { db.close(); }
+    const { privateKey, publicKey } = pair;
+    if (privateKey.type !== 'private' || privateKey.extractable !== false || !privateKey.usages.includes('sign') ||
+        publicKey.type !== 'public' || [privateKey, publicKey].some(key =>
+          key.algorithm.name !== algorithm.name || key.algorithm.namedCurve !== algorithm.namedCurve))
+      throw new Error('device_unavailable');
+    const raw = await crypto.subtle.exportKey('raw', publicKey);
+    return { privateKey, point: encode(raw) };
+  }
+
+  async function sign(request, url) {
+    if (!pending) pending = loadKey().catch(error => { pending = undefined; throw error; });
+    const { privateKey, point } = await pending;
+    const bytes = await request.clone().arrayBuffer();
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    const hex = [...hash].map(v => v.toString(16).padStart(2, '0')).join('');
+    const time = String(Date.now());
+    const nonce = encode(crypto.getRandomValues(new Uint8Array(16)));
+    const message = ['madang-device-v1', request.method, location.origin, url.pathname + url.search, hex,
+      request.headers.get('X-CSRF-Token') || '', time, nonce].join('\n');
+    const signature = await crypto.subtle.sign(signing, privateKey, new TextEncoder().encode(message));
+    request.headers.set('X-Madang-Key', point);
+    request.headers.set('X-Madang-Time', time);
+    request.headers.set('X-Madang-Nonce', nonce);
+    request.headers.set('X-Madang-Signature', encode(signature));
+  }
+
+  const LIMIT = 20000;
+
+  async function send(input, init) {
+    const request = new Request(input, { ...init, credentials: 'same-origin', mode: 'same-origin', redirect: 'error' });
+    const url = new URL(request.url);
+    if (url.origin !== location.origin || !url.pathname.startsWith('/console/api/') ||
+        (request.method !== 'GET' && request.method !== 'POST')) throw new TypeError('invalid_device_request');
+    // Only the server's explicit CLI-only page omits device proof. Registered deployments never fall back.
+    if (document.documentElement.dataset.deviceProof !== 'optional') {
+      try { await sign(request, url); }
+      catch { throw new Error('device_unavailable'); }
+    }
+    const answer = await fetch(request), body = await answer.arrayBuffer();
+    return new Response(body.byteLength ? body : null, answer);
+  }
+
+  // Given up, by whoever asked or because no answer came, it fails with an AbortError. Whether a change arrived is not known then.
+  window.madangDeviceFetch = (input, init) => new Promise((resolve, reject) => {
+    const own = new AbortController(), theirs = init?.signal;
+    const giveUp = () => {
+      own.abort();
+      reject(new DOMException('No answer', 'AbortError'));
+    };
+    if (theirs?.aborted) return giveUp();
+    theirs?.addEventListener('abort', giveUp);
+    const timer = setTimeout(giveUp, LIMIT);
+    send(input, { ...init, signal: own.signal }).then(resolve, reject).finally(() => {
+      clearTimeout(timer);
+      theirs?.removeEventListener('abort', giveUp);
+    });
+  });
+})();

@@ -1,0 +1,327 @@
+// What the owner does to Dot workers besides giving them work: asking for their state, ending them, and the list of them in every room.
+function createWorkers({
+  dom, words, notice, http, access, people, now, fleet, hold, release, stale, goInbox, lightUp, dotSays, paintTargets, refresh, signedOut
+}) {
+  const { $, t, localize, create, setText, sync, button, foldedLines, ago, short, stamp, hourTime, dayTime, whenBack, lastOnly } = dom;
+  const { noteLine, noteOf, noteAdvice, silentText, stoppedText, expired, dotRefusal } = words;
+  const { tell, confirmAction } = notice;
+  const { Rejection, request } = http;
+  const { directsDots } = access;
+  const { agentName, nameOf, checkerName, readChecks, infoOf, endsSoon, endable, readWorkers, workerOf, readHelpers, helpersAtWork, helperLines } = people;
+  const targets = $('targets');
+
+  // What the owner can do to a worker besides giving it a task.
+  function manageActions(w) {
+    if (!directsDots()) return [];
+    const act = (op, first, again, run) => ({ key: op, text: unconfirmed(op, w) ? again : first, run: run || (() => manageDot(op, w)) });
+    return [
+      w.canCheck && act('check', t('상태 묻기', 'Ask status'), t('다시 묻기', 'Ask again')),
+      w.canRetire && w.opId && act('retire', t('끝내기', 'End'), t('다시 끝내기', 'End again'), () => endWorker(w))
+    ].filter(Boolean);
+  }
+
+  // ---------- ending workers ----------
+  // The server ends these only by force; one whose result is being checked ends its check with it.
+  const atWork = w => !!w.checkedBy || w.state === 'busy' || w.state === 'spawning';
+  const countText = n => t('작업자 ' + n + '명', n === 1 ? '1 worker' : n + ' workers');
+  const CHANGED = t('그사이 함께 끝날 작업자나 그 일이 바뀌었습니다.', 'The workers that end with it, or their work, have changed meanwhile.');
+  // Whether the Dot is asked to stop it in ChatGPT as well: once its task was taken up, and as long as its turn is not known to have ended
+  // (requestStop, src/dot/stop.ts).
+  const stopsToo = w => !w.seat && !w.dotWait && !w.stopped && (w.activeOp ? ['busy', 'spawning'].includes(w.state) && w.activeOp.outcome !== 'queued' : w.state === 'busy');
+  const FRESH_LIST = 600000; // An older list says nothing about who is at work now.
+  function stopText(w) {
+    const checker = w.checkedBy && (openBox.open && openList.find(x => x.id === w.checkedBy.worker) || workerOf(w.checkedBy.worker));
+    const whom = checker && stopsToo(checker) ? t('확인 작업자', 'the checker') : w.ends?.busy > 0 ? t('일하는 작업자', 'the workers at work') : stopsToo(w) ? t('이 작업자', 'this worker') : '';
+    const helpers = whom ? (w.effort === 'ultra' || !!w.helpers) && !w.ends : !w.checkedBy && helpersAtWork(w.helpers) > 0 && Date.now() - w.helpers.at < FRESH_LIST;
+    return (whom || helpers) && t('ChatGPT에도 ' + [whom, helpers && '서브에이전트'].filter(Boolean).join('와 ') + '를 멈추라고 요청합니다. 이미 쓴 파일은 남습니다.',
+      'ChatGPT is asked to stop ' + [whom, helpers && (whom ? 'its subagents' : 'its subagents at work')].filter(Boolean).join(' and ') + ' too. Files already written stay.');
+  }
+  // What goes with it is said first, in the same words wherever a worker is ended. With a lead end those that have a part of its task:
+  // the server names them by the rule it ends them by (ends, src/dot/agents.ts). again: it is no longer what the owner was told of before.
+  const askEnd = (w, name, quote, again) => confirmAction({ title: t(name + ' 끝내기', 'End ' + name), where: 'Dot · ' + w.dot, quote, ok: t('끝내기', 'End'), danger: true, text: [
+    again && CHANGED,
+    // The end of a check is not the end of the worker whose result it is.
+    w.checks ? t('확인만 끝납니다. 지금까지의 결과는 그대로 남고, 맡았던 작업자에게 바로 이어서 맡길 수 있습니다.', 'Only the check ends. The result so far stays, and the worker that did the task can take the next one.')
+      : t('마당이 이 작업자와의 연결을 끊습니다. 기록은 남고, 대화는 이어지지 않습니다.', 'Madang ends its link to this worker. Its messages stay; its conversation does not continue.'),
+    w.checkedBy && t('진행 중인 결과 확인도 함께 끝나고, 지금까지의 결과는 남습니다.', 'The check of its result ends with it; the result so far stays.'),
+    w.ends && t('이 닷 리드가 맡긴 일도 함께 끝납니다.', 'The parts this lead asked for end with it.'),
+    w.ends?.workers > 0 ? t('함께 끝나는 작업자: ' + w.ends.workers + '명 (일하는 중 ' + w.ends.busy + '명).', 'Workers that end with it: ' + w.ends.workers + ' (' + w.ends.busy + ' at work).')
+      : again && t('함께 끝나는 작업자: 없음.', 'Workers that end with it: none.'),
+    (atWork(w) && !w.checks && !w.checkedBy || w.ends?.busy > 0) && t('하던 일은 결과 없이 끝납니다.', 'Unfinished work ends without a result.'),
+    stopText(w)
+  ].filter(Boolean).join(' ') });
+  // Only what the owner agreed to ends. When others would go along by now, or are at other work, the server ends nobody and says so (ends),
+  // and they are asked again. end: ends it, and gives what is so by now if it could not.
+  async function askAndEnd(w, name, quote, end) {
+    for (let again = false; await askEnd(w, name, quote, again); again = true) {
+      const ends = await end(w);
+      if (!ends) return;
+      w = { ...w, ends };
+    }
+  }
+  const toldOf = w => ({ expectedOpId: w.opId, expectedEnds: w.ends?.mark || '' });
+  const askEndIdle = (dot, names) => confirmAction({ title: t('대기 중인 작업자 ' + names.length + '명 끝내기', names.length === 1 ? 'End 1 idle worker' : 'End ' + names.length + ' idle workers'),
+    where: 'Dot · ' + dot, quote: names.join(', '), ok: t('끝내기', 'End'), danger: true,
+    text: t('일이 없는 작업자만 끝냅니다. 기록은 남고, 이 작업자들의 대화는 이어지지 않습니다.', 'Only workers without work end. Their messages stay; their conversations do not continue.') });
+  // The end of a worker, or the question for its state. What the page shows is no longer the last word then, and those that have ended
+  // are no recipients any more, nor does anybody end them once more.
+  async function send(payload) {
+    const result = await request('dot-worker', payload);
+    if (result?.ok !== true || payload.op === 'retire' && !Array.isArray(result.ended)) throw new Error('Missing confirmation');
+    stale();
+    reads.changed();
+    const gone = result.ended || [];
+    openList = openList.filter(w => !gone.includes(w.id));
+    // What the page had chosen itself it chooses anew with the next news (suggestDot).
+    if (gone.includes(now.draft.dot?.id)) now.draft.dot = null;
+    return result;
+  }
+  // One after the other. say: where it is told how far this is. What there is to say afterwards, or what the owner was not told of (ends), or
+  // null when nobody is signed in any more.
+  async function endAll(list, say) {
+    let ended = 0, problem = '', ends;
+    hold();
+    try {
+      for (const [i, w] of list.entries()) {
+        say(t('끝내는 중… ', 'Ending… ') + (i + 1) + '/' + list.length);
+        ended += (await send({ op: 'retire', job: w.job, request: crypto.randomUUID(), worker: w.id, ...toldOf(w), force: w.force })).ended.length;
+      }
+    } catch (err) {
+      if (err.status === 401) signedOut(expired);
+      else if (err.ends) ends = err.ends;
+      else problem = err instanceof Rejection && err.status > 0 && err.status < 500 && err.status !== 408 ? dotRefusal(err) : t('나머지는 처리됐는지 확인하지 못했습니다. 목록을 보고 다시 누르세요.', 'The rest could not be confirmed. Look at the list and press again.');
+    } finally {
+      release();
+    }
+    return now.csrf ? { ends, problem, said: [ended ? t(countText(ended) + '을 끝냈습니다.', 'Ended ' + countText(ended) + '.') : '', problem].filter(Boolean).join(' ') } : null;
+  }
+  function endWorker(w) {
+    const at = now.job;
+    return askAndEnd(w, nameOf(w.id), '', async w => at === now.job && manageDot('retire', w, { ...toldOf(w), force: atWork(w) }));
+  }
+  async function endIdle(dot) {
+    const at = now.job, list = readWorkers(now.room).filter(w => w.dot === dot && endable(w));
+    if (!list.length || now.busy || now.pending || !now.fresh || !window.crypto?.randomUUID) return;
+    if (!await askEndIdle(dot, list.map(w => nameOf(w.id))) || at !== now.job || now.busy || now.pending) return;
+    const over = await endAll(list.map(w => ({ ...w, job: at, force: false })), tell);
+    if (!over) return;
+    const notice = dotSays(over.said);
+    refresh(!over.problem);
+    tell(notice);
+  }
+  // ---------- the workers of every room ----------
+  const openBox = $('workers'), openButton = $('open-workers'), endedBox = $('workers-ended'), reads = lastOnly();
+  let openList = [], endedList = [], openNotes = new Map(), opened = 0; // opened: how often the list was opened
+  function paintButton() {
+    openButton.hidden = !now.room?.targets.some(x => infoOf(x).kind === 'dot');
+  }
+  // Whether this answer is still the one to show.
+  async function readOpen() {
+    const next = await reads.ask(off => request('dot-open', null, off));
+    if (!next) return false;
+    openList = (Array.isArray(next.workers) ? next.workers : []).filter(w => w && typeof w.id === 'string' && typeof w.dot === 'string')
+      .map(w => ({ ...w, seat: !!w.waitsForSeat, dotWait: !!w.waitsForDot, effort: w.effort?.requested || workerOf(w.id)?.effort, helpers: readHelpers(w.helpers) }));
+    endedList = (Array.isArray(next.ended) ? next.ended : []).filter(w => w && typeof w.id === 'string' && stamp(w.endedAt));
+    openNotes = new Map((Array.isArray(next.dots) ? next.dots : []).map(n => [n?.dot, noteOf(n)]).filter(([, n]) => n));
+    return true;
+  }
+  const openName = w => readChecks(w.checks) ? checkerName(readChecks(w.checks).alias || agentName(w.checks.worker)) : short(w.alias, 40) || agentName(w.id);
+  // Why it ended (retire_reason on the server), in the owner's words.
+  const ENDS = new Map(localize([['checked', '확인 마침', 'check done'], ['owner_ended', '내가 끝냄', 'ended by you'], ['retired', '리드가 끝냄', 'ended by its lead'], ['forced', '리드가 끝냄', 'ended by its lead'],
+    ['worker_expired', '7일 동안 일이 없어 종료', 'ended after 7 days without a task'], ['spawn_failed', '시작하지 못함', 'could not start'], ['check_refused', '시작하지 못함', 'could not start'],
+    ['lead_ended', '리드와 함께 끝남', 'ended with its lead'], ['stopped', '완료 보고 없이 멈춤', 'stopped without a final report']]));
+  // From when to when: the hours alone for today, else with the day.
+  function spanText(from, to) {
+    const today = ms => new Date(ms).toDateString() === new Date().toDateString();
+    return (today(from || to) && today(to) ? hourTime : dayTime).formatRange(from || to, to).replace(/\s*[~–]\s*/, t('~', '–'));
+  }
+  const openState = w => w.closed ? t('이 콘솔에 없는 방 · 맡긴 쪽에서 끝냄', 'Room not in this console · ended by whoever assigned it')
+    : w.dotWait ? silentText() : w.seat ? t('빈자리를 기다림', 'Waits for a free place')
+    : w.attention === 'uncertain' ? t('상태 확인 안 됨', 'State unknown') : w.attention ? t('답을 기다림', 'Waits for an answer')
+    : w.part && w.state === 'idle' ? t('맡은 일을 마침 · 리드를 기다림', 'Done with its part · waits for the lead')
+    : w.checkedBy ? t('일을 마침 · 확인 작업자가 보는 중', 'Done · its result is being checked') : w.stopped ? stoppedText(w) : w.idle ? t('대기', 'Idle') : w.state === 'busy' ? t('작업 중', 'Working') : t('시작 중', 'Starting');
+  function openNote(text) {
+    setText($('workers-note'), text);
+    $('workers-note').hidden = !text;
+  }
+  function paintOpen() {
+    const dots = [...new Set([...openList.map(w => w.dot), ...openNotes.keys()])];
+    sync($('workers-list'), dots.length ? dots : [''], d => d, () => {
+      const box = create('section'), head = create('div'), title = create('h3'), meta = create('span'), list = create('ul');
+      const idle = button(() => endOpenIdle(openList.filter(w => w.dot === box.dataset.dot && w.idle && w.opId))), why = create('p');
+      head.className = 'workers-head';
+      meta.className = 'hint';
+      idle.className = 'small workers-idle';
+      list.className = 'workers-rows';
+      head.append(title, meta, idle);
+      why.className = 'hint workers-why';
+      box.append(head, why, list);
+      box.parts = { title, meta, idle, why, list };
+      return box;
+    }, (box, dot) => {
+      const p = box.parts, mine = openList.filter(w => w.dot === dot), idle = mine.filter(w => w.idle && w.opId).length;
+      box.dataset.dot = dot;
+      setText(p.title, dot ? 'Dot · ' + dot : t('일하거나 기다리는 작업자가 없습니다.', 'No worker is at work or idle.'));
+      const note = openNotes.get(dot);
+      setText(p.meta, dot ? [t(mine.length + '명', mine.length + ' open'), note && noteLine(note)].filter(Boolean).join(' · ') : '');
+      setText(p.why, note ? noteAdvice(note) : '');
+      p.why.hidden = !note;
+      p.idle.hidden = !idle;
+      p.idle.disabled = now.busy;
+      setText(p.idle, t('대기 ' + idle + '명 끝내기', 'End ' + idle + ' idle'));
+      sync(p.list, mine, w => w.id, () => {
+        const li = create('li'), text = create('div'), name = create('strong'), where = create('button'), state = create('span');
+        const end = button(() => endOpen(openList.find(w => w.id === li.dataset.id)));
+        text.className = 'workers-text';
+        where.type = 'button';
+        where.className = 'workers-room';
+        where.addEventListener('click', () => {
+          openBox.close();
+          goInbox(where.dataset.job, '');
+        });
+        end.className = 'quiet small workers-end';
+        text.append(name, where, state);
+        li.append(text, end);
+        li.parts = { name, where, state, end };
+        return li;
+      }, (li, w) => {
+        const q = li.parts, seen = stamp(w.lastContactAt);
+        li.dataset.id = w.id;
+        li.dataset.state = w.attention ? 'wait' : w.idle ? 'idle' : 'busy';
+        setText(q.name, openName(w));
+        q.where.dataset.job = w.job;
+        setText(q.where, fleet.label(w.job));
+        q.where.disabled = !!w.closed;
+        q.where.title = t('이 방 열기', 'Open this room');
+        setText(q.state, [openState(w), w.idle && endsSoon(w.endsAt), seen && t('마지막 연락 ', 'last contact ') + ago(seen)].filter(Boolean).join(' · '));
+        foldedLines(q.name.parentNode, ...helperLines(w.helpers));
+        q.end.hidden = !w.opId;
+        q.end.disabled = now.busy;
+        setText(q.end, t('끝내기', 'End'));
+        q.end.setAttribute('aria-label', t(openName(w) + ' 끝내기', 'End ' + openName(w)));
+      });
+    });
+    endedBox.hidden = !endedList.length;
+    setText(endedBox.firstElementChild, t('최근에 끝난 작업자 ' + endedList.length + '명', endedList.length === 1 ? '1 worker that ended lately' : endedList.length + ' workers that ended lately'));
+    sync(endedBox.lastElementChild, endedList, w => w.id, () => {
+      const li = create('li'), text = create('div', 'workers-text');
+      text.append(create('strong'), create('span', 'workers-where'), create('span'));
+      li.append(text);
+      return li;
+    }, (li, w) => {
+      const [name, where, how] = li.firstChild.children;
+      setText(name, openName(w));
+      setText(where, fleet.label(w.job));
+      setText(how, spanText(stamp(w.createdAt), stamp(w.endedAt)) + ' · ' + (ENDS.get(w.reason) || t('종료됨', 'ended')));
+    });
+  }
+  async function showOpen() {
+    opened++;
+    openList = [];
+    endedList = [];
+    endedBox.hidden = true;
+    endedBox.open = false;
+    $('workers-list').replaceChildren();
+    openNote(t('불러오는 중…', 'Loading…'));
+    openBox.showModal();
+    try {
+      if (!await readOpen()) return;
+      openNote('');
+      paintOpen();
+    } catch (err) {
+      if (err.status === 401) return signedOut(expired);
+      openNote(t('목록을 불러오지 못했습니다. 닫고 다시 여세요.', 'Could not load the list. Close it and open it again.'));
+    }
+  }
+  const openPlace = w => openName(w) + ' (' + fleet.label(w.job) + ')';
+  const whenFree = run => now.busy || now.pending ? openNote(t('진행 중인 요청이 끝난 뒤 다시 시도하세요.', 'Try again after the current request finishes.')) : run();
+  const endOpen = w => whenFree(() => askAndEnd(w, openName(w), openPlace(w), w => whenFree(() => endListed([w]))));
+  const endOpenIdle = list => whenFree(async () => await askEndIdle(list[0].dot, list.map(openPlace)) && whenFree(() => endListed(list)));
+  async function endListed(list) {
+    const ends = () => [...openBox.querySelectorAll('.workers-end:not([hidden])')], place = ends().indexOf(document.activeElement), back = whenBack(), at = opened;
+    const ending = endAll(list.map(w => ({ ...w, force: !w.idle })), openNote);
+    paintOpen();
+    const over = await ending;
+    if (!over) return;
+    refresh(true);
+    let { said } = over;
+    // The list this was pressed in is closed: nothing is asked again, and the page says how it ended.
+    if (at !== opened || !openBox.open) return tell(said || CHANGED + ' ' + t('아무도 끝내지 않았습니다.', 'Nobody was ended.'));
+    try { if (!await readOpen()) return; } catch { said = [said, t('목록을 다시 불러오지 못했습니다. 닫고 다시 여세요.', 'Could not load the list again. Close it and open it again.')].filter(Boolean).join(' '); }
+    paintOpen();
+    openNote(said);
+    // On with the next one, whose row has moved up.
+    back(ends()[Math.min(Math.max(0, place), ends().length - 1)] || $('workers-close'));
+    return over.ends;
+  }
+  openButton?.addEventListener('click', showOpen);
+  $('workers-close')?.addEventListener('click', () => openBox.close());
+  openBox?.addEventListener('click', event => { if (event.target === openBox) openBox.close(); });
+  openBox?.addEventListener('close', () => {
+    if (openBox.open) return; // This comes a little later, when it may be open again.
+    reads.drop();
+    if (openButton.isConnected && !openButton.hidden) openButton.focus({ preventScroll: true });
+  });
+
+  // Ask or end (POST dot-worker 'check', 'retire'). Neither carries a task, so the draft stays. An unconfirmed request is kept
+  // whole, so pressing the same button again repeats the same request ID, as long as it still means the same: an end that went
+  // through gives the worker a new operation.
+  let managing = null; // { op, key, job, opId, fields, payload }
+  const unconfirmed = (op, w, fields) => !!managing && managing.op === op && managing.key === w.id && managing.job === now.job && managing.opId === (w.opId || '') &&
+    (fields === undefined || managing.fields === JSON.stringify(fields));
+  const MANAGE = {
+    check: { now: n => t(n + ' 상태를 묻는 중…', 'Asking about ' + n + '…'),
+      done: n => t(n + ' 상태를 Dot에 물었습니다 · 응답이 오면 목록에 반영됩니다', 'Asked the Dot about ' + n + ' · the list updates when it answers') },
+    retire: { now: n => t(n + ' 끝내는 중…', 'Ending ' + n + '…'),
+      done: (n, more) => t(n + (more ? ' 외 ' + countText(more) + '의' : '') + ' 연결을 끝냈습니다. ChatGPT 쪽 실행이 멈췄는지는 확인하지 못합니다',
+        'Ended ' + n + (more ? ' and ' + countText(more) + ' with it' : '') + '. Whether it stopped running in ChatGPT is unverified') }
+  };
+  async function manageDot(op, w, fields = {}) {
+    if (!now.fresh || !now.room || now.busy || !directsDots() || !w) return;
+    if (!window.crypto?.randomUUID) {
+      tell(t('안전한 요청 번호를 만들 수 없습니다. 보안 연결과 브라우저를 확인하세요.',
+        'Cannot create a secure request ID. Check the secure connection and the browser.'));
+      return;
+    }
+    if (!unconfirmed(op, w, fields)) {
+      const payload = { op, job: now.job, request: crypto.randomUUID(), worker: w.id, ...fields };
+      managing = { op, key: w.id, job: now.job, opId: w.opId || '', fields: JSON.stringify(fields), payload };
+    }
+    const name = nameOf(w.id);
+    // The pressed button is disabled meanwhile and may give way to another. Focus stays in its row unless the owner moved on.
+    const pressed = document.activeElement?.closest('.target-act'), home = pressed?.closest('.target-row')?.dataset.key, back = whenBack();
+    const refocus = () => {
+      const acts = [...targets.querySelectorAll('.target-act')].filter(b => home && !b.disabled && b.closest('.target-row')?.dataset.key === home);
+      back(acts.find(b => b.dataset.act === pressed.dataset.act) || acts[0]);
+    };
+    hold();
+    tell(MANAGE[op].now(name));
+    let done = false, notice = '', ends;
+    try {
+      const { ended } = await send(managing.payload);
+      managing = null;
+      done = true;
+      lightUp(w.id);
+      notice = dotSays(MANAGE[op].done(name, ended?.length - 1));
+    } catch (err) {
+      if (err.status === 401) return signedOut(expired);
+      if (!now.csrf) return;
+      if (err instanceof Rejection && err.status > 0 && err.status < 500 && err.status !== 408) {
+        managing = null;
+        ends = err.ends;
+        notice = ends ? '' : dotSays(dotRefusal(err));
+      } else notice = dotSays(t('처리 여부를 확인하지 못했습니다. 같은 버튼을 다시 누르면 같은 요청 번호로 보내 중복을 막습니다.',
+        'Could not confirm it. Pressing the same button again resends the same request ID, so nothing is duplicated.'));
+    } finally {
+      release();
+    }
+    if (!now.csrf) return;
+    paintTargets();
+    refocus();
+    refresh(done).then(refocus);
+    tell(notice);
+    return ends;
+  }
+
+  return { manageActions, endIdle, paintButton, clear() { managing = null; reads.drop(); } };
+}

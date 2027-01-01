@@ -1,0 +1,39 @@
+{
+  "name": "madang",
+  "version": "0.1.18",
+  "private": true,
+  "description": "A mailbox for AI agents in different places: MCP server on a Cloudflare Worker",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eerraa/madang.git"
+  },
+  "bugs": {
+    "url": "https://github.com/eerraa/madang/issues"
+  },
+  "type": "commonjs",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node test/run.mjs",
+    "dev": "bash wr.sh dev --port 8787",
+    "deploy": "bash wr.sh deploy"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "^1.4.2",
+    "@modelcontextprotocol/server": "^2.3.1",
+    "@simplewebauthn/server": "^13.3.3",
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261208.1",
+    "ws": "8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261209.1",
+    "qrcode-generator": "2.0.4",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.173.1"
+  },
+  "allowScripts": {
+    "workerd@1.20261208.1": true
+  }
+}

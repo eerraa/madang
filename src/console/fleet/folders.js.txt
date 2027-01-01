@@ -1,0 +1,555 @@
+// The sheet for adding a project: browsing the folders of a PC, and making a new one.
+function createFolders({ dom, read, pcs, roomlist, now, openRooms, openProjectSheet }) {
+  const {
+    EN, t, collator, create, setText, setAttr, button, sync, whenBack, lastOnly, text, list, fold, openDialog, explain, FOLDER_ICON,
+    UP_ICON, uuid, sleep, makeSheet, projectTitle
+  } = dom;
+  const { isRef } = read;
+  const { hostOf, projectKey, learnProject } = pcs;
+  const { canManage } = roomlist;
+
+  const FOLDER_POLL = 2000, FOLDER_WAIT = 35000, MAX_FOLDERS = 500;
+
+  // fs.stack[0] is the top of what the PC shows; later entries are folders, by name only.
+  let folderSheet = null;
+  const reads = lastOnly();
+  const fs = { host: null, stack: [], cache: new Map(), get loading() { return reads.waiting; }, error: '', focus: '' };
+  const folderAt = () => fs.stack[fs.stack.length - 1];
+  // A new folder: being named (open, under parent), being made (busy), and the request a retry
+  // repeats (draft, kept across closing the sheet so a lost answer never makes a second folder).
+  const makes = lastOnly();
+  const nf = { open: false, get busy() { return makes.waiting; }, parent: null, draft: null };
+  const folderLocked = () => !!now.opening || nf.busy;
+  const FOLDER_NAME_MAX = 80;
+  const BAD_CHARS = /[<>:"/\\|?*\u0000-\u001f\u007f]/;
+  const RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(\.[^.]*)?$/i;
+  // Parents of a folder by name; the top, which is no folder, is left out.
+  const trailOf = stack => stack.slice(1).map(x => x.name).join(' › ');
+  const folderNameOf = value => typeof value === 'string' ? value.normalize('NFC').trim() : '';
+  const hostNow = () => hostOf(fs.host.id) || fs.host;
+  // With full access any folder of the PC can be opened, else only the folders chosen there and what is in them.
+  const wholePC = () => hostNow().permission === 'access';
+  const canCreate = () => window.madangAccess === 'approve' && hostNow().online;
+
+  // The top comes in the order of the PC: the drives first.
+  function readFolders(value, top) {
+    const seen = new Set();
+    const folders = list(value).filter(f => f && isRef(f.id) && !seen.has(f.id) && seen.add(f.id) && text(f.name, 200))
+      .slice(0, MAX_FOLDERS).map(f => ({ key: f.id, id: f.id, name: projectTitle(text(f.name, 200)) }));
+    return top ? folders : folders.sort((a, b) => collator.compare(a.name, b.name));
+  }
+
+  function buildFolders() {
+    const s = makeSheet('fleet-folders', false);
+    const bar = create('div', 'folder-bar');
+    const up = button('folder-up');
+    up.innerHTML = UP_ICON;
+    up.append(create('span', '', t('상위 폴더', 'Parent folder')));
+    up.addEventListener('click', () => goUp());
+    const nav = create('nav', 'crumbs');
+    nav.setAttribute('aria-label', t('폴더 위치', 'Folder location'));
+    const crumbs = create('ol');
+    nav.append(crumbs);
+    bar.append(up, nav);
+    const state = create('div', 'folder-state');
+    state.setAttribute('role', 'status');
+    state.setAttribute('aria-live', 'polite');
+    const stateText = create('span');
+    const retry = button('', t('다시 시도', 'Try again'), () => {
+      fs.cache.delete(folderAt()?.id ?? '');
+      loadFolders();
+    });
+    state.append(stateText, retry);
+    const items = create('ul', 'folder-list');
+    items.setAttribute('aria-label', t('하위 폴더', 'Subfolders'));
+    const more = create('p', 'hint folder-more', t('폴더가 많아 일부만 보입니다. 없으면 한 단계 안에서 찾으세요.', 'Showing some folders. If yours is missing, look one level in.'));
+
+    // New project folder: a toggle under the list, then a small form that names the place first.
+    const nfBox = create('div', 'folder-new');
+    const nfToggle = button('folder-new-toggle');
+    const plus = create('span', 'folder-new-plus', '+');
+    plus.setAttribute('aria-hidden', 'true');
+    nfToggle.append(plus, create('span', '', t('여기에 새 프로젝트 폴더 만들기', 'New project folder here')));
+    nfToggle.setAttribute('aria-expanded', 'false');
+    nfToggle.setAttribute('aria-controls', 'fleet-new-folder');
+    nfToggle.addEventListener('click', () => toggleNewFolder(!nf.open));
+    const nfForm = create('form', 'folder-new-form');
+    nfForm.id = 'fleet-new-folder';
+    nfForm.noValidate = true;
+    nfForm.hidden = true;
+    nfForm.setAttribute('aria-labelledby', 'fleet-new-folder-title');
+    const nfTitle = create('h3', 'sheet-sub', t('새 프로젝트 폴더', 'New project folder'));
+    nfTitle.id = 'fleet-new-folder-title';
+    const nfWhere = create('p', 'folder-new-where');
+    nfWhere.id = 'fleet-new-folder-where';
+    const nfLabel = create('label', 'field', t('폴더 이름', 'Folder name'));
+    nfLabel.htmlFor = 'fleet-new-folder-name';
+    const nfInput = create('input', 'room-name-input');
+    Object.assign(nfInput, { type: 'text', id: 'fleet-new-folder-name', maxLength: FOLDER_NAME_MAX, autocomplete: 'off', spellcheck: false });
+    nfInput.placeholder = t('예) my-app', 'e.g. my-app');
+    nfInput.setAttribute('autocapitalize', 'off');
+    nfInput.setAttribute('autocorrect', 'off');
+    nfInput.setAttribute('enterkeyhint', 'done');
+    nfInput.setAttribute('aria-describedby', 'fleet-new-folder-where fleet-new-folder-rule');
+    const nfRule = create('p', 'hint', t('빈 폴더 하나를 만들며 덮어쓰지 않습니다. 1–' + FOLDER_NAME_MAX + '자.',
+      'Makes one empty folder; never overwrites. 1–' + FOLDER_NAME_MAX + ' characters.'));
+    nfRule.id = 'fleet-new-folder-rule';
+    const nfMsg = create('p', 'form-msg');
+    nfMsg.setAttribute('role', 'status');
+    nfMsg.setAttribute('aria-live', 'polite');
+    const nfActions = create('div', 'folder-new-actions');
+    const nfCancel = button('quiet', t('취소', 'Cancel'), () => toggleNewFolder(false));
+    const nfSubmit = create('button', 'primary folder-new-submit');
+    nfSubmit.type = 'submit';
+    nfActions.append(nfCancel, nfSubmit);
+    nfForm.append(nfTitle, nfWhere, nfLabel, nfInput, nfRule, nfMsg, nfActions);
+    const nfOff = create('p', 'hint folder-new-off');
+    nfBox.append(nfToggle, nfForm, nfOff);
+
+    s.body.append(bar, state, items, more, nfBox);
+    const cancel = button('quiet', t('닫기', 'Close'), () => s.dialog.close());
+    const choose = button('primary folder-choose');
+    choose.addEventListener('click', () => chooseFolder(folderAt()));
+    s.foot.append(cancel, choose);
+    Object.assign(s, { up, crumbs, state, stateText, retry, items, more, choose, nfBox, nfToggle, nfForm, nfWhere, nfInput, nfMsg, nfCancel, nfSubmit, nfOff });
+    nfInput.addEventListener('input', () => {
+      nfInput.removeAttribute('aria-invalid');
+      if (!nf.busy) nfNote('');
+      paintNewFolder();
+    });
+    // Escape in the name field closes only the form, not the whole sheet.
+    nfInput.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || nf.busy) return;
+      event.preventDefault();
+      event.stopPropagation();
+      toggleNewFolder(false);
+    });
+    nfForm.addEventListener('submit', event => {
+      event.preventDefault();
+      createFolder();
+    });
+    items.addEventListener('keydown', event => {
+      const from = event.target.closest?.('.folder-in');
+      if (!from || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      const all = Array.from(items.querySelectorAll('.folder-in'));
+      const at = all.indexOf(from);
+      const to = event.key === 'Home' ? all[0] : event.key === 'End' ? all[all.length - 1]
+        : all[at + (event.key === 'ArrowDown' ? 1 : -1)];
+      if (!to) return;
+      event.preventDefault();
+      to.focus();
+      to.scrollIntoView?.({ block: 'nearest' });
+    });
+    s.dialog.addEventListener('keydown', event => {
+      const typing = event.target.closest?.('input, textarea, select');
+      if (!typing && (event.key === 'Backspace' || (event.altKey && event.key === 'ArrowLeft')) && fs.stack.length > 1) {
+        event.preventDefault();
+        goUp();
+      }
+    });
+    s.dialog.addEventListener('close', () => {
+      if (s.dialog.open) return;
+      reads.drop();
+      dropNewFolder();
+      if (s.opener?.isConnected && !s.opener.closest('[hidden]')) s.opener.focus({ preventScroll: true });
+      s.opener = null;
+    });
+    return s;
+  }
+
+  function nfNote(message, tone = 'error') {
+    folderSheet.nfMsg.dataset.tone = tone;
+    setText(folderSheet.nfMsg, message);
+  }
+  // A request still running is not waited for any more; its draft stays for a retry of the same name.
+  function dropNewFolder() {
+    makes.drop();
+    nf.open = false;
+    folderSheet.nfInput.value = '';
+    nfNote('');
+  }
+
+  function makeFolderRow() {
+    const li = create('li', 'folder-row');
+    const into = button('folder-in');
+    const icon = create('span', 'folder-icon');
+    icon.innerHTML = FOLDER_ICON;
+    const name = create('span', 'folder-name');
+    const go = create('span', 'project-go');
+    go.setAttribute('aria-hidden', 'true');
+    into.append(icon, name, go);
+    into.addEventListener('click', () => li.item && enterFolder(li.item));
+    const pick = button('folder-pick', t('프로젝트로 열기', 'Open as project'));
+    pick.addEventListener('click', () => li.item && chooseFolder(li.item));
+    li.append(into, pick);
+    li.parts = { into, name, pick };
+    return li;
+  }
+  function updateFolderRow(li, item) {
+    li.item = item;
+    setText(li.parts.name, item.name);
+    const off = folderLocked();
+    if (li.parts.into.disabled !== off) li.parts.into.disabled = off;
+    if (li.parts.pick.disabled !== off) li.parts.pick.disabled = off;
+    setAttr(li.parts.into, 'aria-label', item.name + t(' · 안으로 들어가기', ' · go inside'));
+    setAttr(li.parts.pick, 'aria-label', t(item.name + ' 폴더를 프로젝트로 열기', 'Open folder ' + item.name + ' as a project'));
+  }
+
+  function makeCrumb() {
+    const li = create('li');
+    const b = button('crumb');
+    b.addEventListener('click', () => {
+      const at = Number(li.dataset.key);
+      if (folderLocked()) return;
+      if (at >= 0 && at < fs.stack.length - 1) {
+        const from = fs.stack[at + 1]?.id;
+        fs.stack.length = at + 1;
+        fs.focus = from || '';
+        loadFolders();
+      }
+    });
+    const here = create('span', 'crumb-here');
+    here.setAttribute('aria-current', 'location');
+    li.append(b, here);
+    li.parts = { b, here };
+    return li;
+  }
+  function updateCrumb(li, item) {
+    setText(li.parts.b, item.name);
+    setText(li.parts.here, item.name);
+    li.parts.b.hidden = item.last;
+    li.parts.here.hidden = !item.last;
+    li.parts.b.disabled = fs.loading || folderLocked();
+  }
+
+  // The new-folder toggle, form and hint; the form always says where the folder will be made.
+  function paintNewFolder() {
+    const s = folderSheet;
+    if (!s || !fs.host) return;
+    const at = folderAt();
+    const root = fs.stack.length === 1;
+    const allowed = canCreate();
+    // Moving to another folder, or losing the right to create, closes a form not yet sent.
+    if (nf.open && !nf.busy && (!allowed || root || nf.parent !== at.id)) {
+      nf.open = false;
+      s.nfInput.value = '';
+      s.nfInput.removeAttribute('aria-invalid');
+      nfNote('');
+    }
+    const open = nf.open || nf.busy;
+    let off = '';
+    if (allowed && root) off = t('새 프로젝트 폴더는 위에서 들어갈 곳을 고른 뒤 그 안에 만듭니다.', 'To make a new project folder, go into one of these first.');
+    else if (window.madangAccess && window.madangAccess !== 'approve') off = t('새 프로젝트 폴더는 ‘작업 지시와 승인’ 권한이 있는 기기에서만 만들 수 있습니다.', 'New project folders can be created only from a device with ‘Assign and approve’ access.');
+    s.nfBox.hidden = !off && !(allowed && !root);
+    s.nfOff.hidden = !off;
+    setText(s.nfOff, off);
+    s.nfToggle.hidden = !allowed || root || open;
+    s.nfToggle.disabled = fs.loading || !!fs.error || folderLocked();
+    setAttr(s.nfToggle, 'aria-expanded', String(open));
+    s.nfForm.hidden = !open;
+    if (!open) return;
+    setText(s.nfWhere, t('만들 위치 · ', 'Location · ') + [topName(), ...fs.stack.slice(1).map(x => x.name)].join(' › '));
+    const name = folderNameOf(s.nfInput.value);
+    s.nfInput.readOnly = nf.busy;
+    s.nfCancel.disabled = nf.busy;
+    s.nfSubmit.disabled = nf.busy || fs.loading || !!now.opening;
+    setAttr(s.nfSubmit, 'aria-busy', nf.busy ? 'true' : null);
+    setText(s.nfSubmit, nf.busy ? t('만드는 중…', 'Creating…') : name ? t('‘' + at.name + '’ 안에 만들기', 'Create in ‘' + at.name + '’') : t('폴더 만들기', 'Create folder'));
+    setAttr(s.nfSubmit, 'aria-label', nf.busy ? null : name ? t('‘' + at.name + '’ 안에 ‘' + name + '’ 폴더 만들기', 'Create folder ‘' + name + '’ in ‘' + at.name + '’') : null);
+  }
+
+  const topName = () => wholePC() ? hostNow().title : t('허용된 폴더', 'Allowed folders');
+  function paintFolders() {
+    const s = folderSheet;
+    if (!s || !fs.host) return;
+    const host = hostNow(), whole = wholePC();
+    setText(s.title, t('프로젝트 추가 · ', 'Add project · ') + host.title);
+    setText(s.lede, t('폴더를 고르면 프로젝트가 되고, 거기서 일할 방이 열립니다.', 'The folder you choose becomes a project, and a room opens to work in it.') +
+      (whole ? '' : t(' 그 PC에서 허용한 폴더 안에서만 고를 수 있습니다.', ' Only folders allowed on that PC can be chosen.')));
+    const at = folderAt();
+    const root = fs.stack.length === 1;
+    sync(s.crumbs, fs.stack.map((x, i) => ({ key: String(i), name: i ? x.name : topName(), last: i === fs.stack.length - 1 })), makeCrumb, updateCrumb);
+    s.up.disabled = root || fs.loading || folderLocked();
+    const data = fs.cache.get(at.id ?? '');
+    const shown = fs.loading || fs.error ? [] : data?.folders || [];
+    sync(s.items, shown, makeFolderRow, updateFolderRow);
+    s.items.hidden = !shown.length;
+    s.more.hidden = !data?.truncated || fs.loading || !!fs.error;
+    let line = '';
+    if (fs.loading) line = t('PC에서 폴더 목록을 받는 중…', 'Getting folders from the PC…');
+    else if (fs.error) line = fs.error;
+    else if (data && !shown.length) line = !root ? t('하위 폴더가 없습니다. 아래 버튼으로 이 폴더를 열 수 있습니다.', 'No subfolders. Open this folder with the button below.')
+      : whole ? t('지금 열 수 있는 드라이브가 없습니다.', 'No drive can be opened right now.')
+      : t('허용된 폴더가 없습니다. 그 PC의 이 PC 설정 → 작업 공간에서 폴더를 추가하세요.', 'No allowed folders. Add one in This PC settings → Workspaces on that PC.');
+    else if (data && !(root && whole)) line = (EN ? shown.length + (root ? ' allowed' : '') + (shown.length === 1 ? (root ? ' folder' : ' subfolder') : (root ? ' folders' : ' subfolders'))
+      : (root ? '허용된 폴더 ' : '하위 폴더 ') + shown.length + '개') + (data.truncated ? t(' · 일부만 표시', ' · partial list') : '');
+    setText(s.stateText, line);
+    s.state.dataset.kind = fs.loading ? 'loading' : fs.error ? 'error' : 'ok';
+    s.state.hidden = !line;
+    s.retry.hidden = !fs.error || fs.loading;
+    // At the top each folder has its own button.
+    s.choose.hidden = root;
+    s.choose.disabled = root || fs.loading || folderLocked();
+    setText(s.choose, root ? '' : t('‘' + at.name + '’ 프로젝트로 열기', 'Open ‘' + at.name + '’ as a project'));
+    setAttr(s.choose, 'aria-label', root ? null : t(at.name + ' 폴더를 프로젝트로 열기', 'Open folder ' + at.name + ' as a project'));
+    paintNewFolder();
+    paintRemoved();
+  }
+
+  function repaintFolders() { if (folderSheet?.dialog.open) paintFolders(); }
+  function closeFolders() { if (folderSheet?.dialog.open) folderSheet.dialog.close(); }
+  const foldersOpener = () => folderSheet?.opener || null;
+  function clearFolders() {
+    reads.drop();
+    makes.drop();
+    nf.draft = null;
+  }
+  function openFolders(host, opener) {
+    if (!now.ctx || now.opening || openDialog()) return;
+    folderSheet ||= buildFolders();
+    fs.host = host;
+    fs.stack = [{ id: null }];
+    fs.cache = new Map();
+    fs.error = '';
+    fs.focus = '';
+    dropNewFolder();
+    folderSheet.opener = opener || document.activeElement;
+    folderSheet.dialog.showModal();
+    folderSheet.close.focus();
+    loadFolders();
+  }
+
+  function enterFolder(item) {
+    if (fs.loading || folderLocked()) return;
+    fs.stack.push({ id: item.id, name: item.name });
+    fs.focus = '';
+    loadFolders();
+  }
+  function goUp() {
+    if (fs.stack.length < 2 || folderLocked()) return;
+    fs.focus = fs.stack.pop().id;
+    loadFolders();
+  }
+
+  function toggleNewFolder(open) {
+    const s = folderSheet;
+    if (!s || nf.busy) return;
+    nf.open = !!open && canCreate() && fs.stack.length > 1 && !fs.loading && !fs.error;
+    nf.parent = nf.open ? folderAt().id : null;
+    if (!nf.open) {
+      s.nfInput.value = '';
+      s.nfInput.removeAttribute('aria-invalid');
+      nfNote('');
+    }
+    paintFolders();
+    (nf.open ? s.nfInput : s.nfToggle.hidden ? s.close : s.nfToggle).focus();
+  }
+
+  // POST folders and new-folder answer { pending } until the PC has done it: the same is asked again every 2 s, for up to 35 s.
+  // The last answer may still be that one.
+  async function askPC(mine, path, payload, off) {
+    for (const started = Date.now(); ; await sleep(FOLDER_POLL)) {
+      if (off.signal.aborted) return null;
+      const result = await mine.request(path, payload, off);
+      if (result?.ok !== true) throw new Error('Invalid answer of the PC');
+      if (result.pending !== true || Date.now() - started + FOLDER_POLL > FOLDER_WAIT) return result;
+    }
+  }
+
+  // quiet keeps focus where it is (a refresh after a failed create, with the cursor in the form).
+  async function loadFolders(quiet = false) {
+    if (!now.ctx || !fs.host) return;
+    const mine = now.ctx, at = folderAt(), key = at.id ?? '', back = whenBack();
+    fs.error = '';
+    const settle = () => {
+      paintFolders();
+      const s = folderSheet;
+      if (quiet) return;
+      const target = (fs.focus && Array.from(s.items.children).find(li => li.item?.id === fs.focus)?.parts.into)
+        || s.items.querySelector('.folder-in') || (fs.error ? s.retry : s.choose.disabled ? s.close : s.choose);
+      fs.focus = '';
+      back(target, false);
+    };
+    if (fs.cache.has(key)) {
+      reads.drop();
+      return settle();
+    }
+    const payload = { hostId: fs.host.id };
+    if (at.id) payload.parentId = at.id;
+    try {
+      const asked = reads.ask(off => askPC(mine, 'folders', payload, off));
+      paintFolders();
+      const result = await asked;
+      if (!result) return;
+      if (Array.isArray(result.folders)) fs.cache.set(key, { folders: readFolders(result.folders, !at.id), truncated: result.truncated === true });
+      else if (result.pending !== true) throw new Error('Invalid folder list');
+      else {
+        const h = hostNow();
+        fs.error = h.online ? t('PC가 35초 안에 답하지 않았습니다. PC가 켜져 있는지 확인하고 다시 시도하세요.', 'The PC did not answer within 35 seconds. Check that it is on and try again.')
+          : t(h.title + ' · 오프라인입니다. PC가 연결된 뒤 다시 시도하세요.', h.title + ' is offline. Try again once it connects.');
+      }
+    } catch (err) {
+      if (err?.status === 401) {
+        folderSheet.dialog.close();
+        mine.expired();
+        return;
+      }
+      fs.error = explain(err, err?.status === 403 ? t('이 폴더는 볼 수 없습니다.', 'This folder cannot be viewed.')
+          : t('폴더 목록을 받지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not get the folder list. Wait a moment and try again.'));
+    }
+    settle();
+  }
+
+  // Locally rejects names the PC would refuse or that would reach outside the open folder.
+  function folderNameProblem(name, siblings) {
+    if (!name) return t('새 폴더 이름을 입력하세요.', 'Enter a name for the new folder.');
+    if (name.length > FOLDER_NAME_MAX) return t('폴더 이름은 ' + FOLDER_NAME_MAX + '자까지 쓸 수 있습니다.', 'Folder names can be up to ' + FOLDER_NAME_MAX + ' characters.');
+    if (name === '.' || name === '..' || BAD_CHARS.test(name) || /[. ]$/.test(name) || RESERVED.test(name))
+      return t('폴더 이름으로 쓸 수 없습니다. < > : " / \\ | ? * 와 끝의 마침표, CON 같은 예약된 이름은 쓸 수 없습니다.',
+        'This name cannot be used for a folder. Avoid < > : " / \\ | ? *, a trailing dot and reserved names such as CON.');
+    const same = siblings.find(f => fold(f.name) === fold(name));
+    if (same) return t('‘' + same.name + '’ 폴더가 이미 있습니다. 목록에서 열거나 다른 이름을 쓰세요.',
+      'Folder ‘' + same.name + '’ already exists. Open it from the list or use another name.');
+    return '';
+  }
+
+  // The same request id makes every retry the same request.
+  async function createFolder() {
+    const s = folderSheet;
+    if (!now.ctx || !s || !fs.host || nf.busy || fs.loading || now.opening) return;
+    const host = hostNow();
+    const parent = folderAt();
+    if (!parent.id || !canCreate()) return;
+    const name = folderNameOf(s.nfInput.value);
+    const problem = folderNameProblem(name, fs.cache.get(parent.id)?.folders || []);
+    if (problem) {
+      s.nfInput.setAttribute('aria-invalid', 'true');
+      nfNote(problem);
+      s.nfInput.focus();
+      return;
+    }
+    const key = projectKey(host.id, parent.id) + '\u0000' + name;
+    if (nf.draft?.key !== key) nf.draft = { key, id: uuid() };
+    const payload = { hostId: host.id, parentId: parent.id, name, requestId: nf.draft.id };
+    const mine = now.ctx, back = whenBack();
+    nfNote(t('PC에서 ‘' + name + '’ 폴더를 만드는 중입니다…', 'Creating folder ‘' + name + '’ on the PC…'), 'ok');
+    let folder = null, message = '', refresh = false, invalid = false;
+    const retrySafe = t(' 다시 눌러도 폴더는 두 번 생기지 않습니다.', ' Trying again never makes it twice.');
+    try {
+      const asked = makes.ask(off => askPC(mine, 'new-folder', payload, off));
+      paintFolders();
+      const result = await asked;
+      if (!result) return;
+      const made = result.folder;
+      if (made && isRef(made.id) && text(made.name, 200)) folder = { id: made.id, name: text(made.name, 200) };
+      else if (result.pending !== true) throw new Error('Invalid new folder');
+      else message = (host.online ? t('PC가 35초 안에 답하지 않았습니다.', 'The PC did not answer within 35 seconds.')
+        : t(host.title + ' · 오프라인입니다.', host.title + ' is offline.')) + retrySafe;
+    } catch (err) {
+      if (err?.status === 401) {
+        s.dialog.close();
+        mine.expired();
+        return;
+      }
+      const status = err?.status;
+      // These answers are final for this request; a later attempt starts a new one.
+      if ([400, 403, 404, 409, 410].includes(status)) nf.draft = null;
+      refresh = status === 409 || status === 410;
+      invalid = status === 400;
+      if (status === 0 || err?.name === 'AbortError' || err instanceof TypeError)
+        message = t('연결이 끊겼습니다.', 'The connection dropped.') + retrySafe;
+      else message = explain(err,
+        status === 400 ? t('이 이름으로는 폴더를 만들 수 없습니다. 다른 이름을 쓰세요.', 'A folder cannot be created with this name. Use another name.')
+          : status === 403 ? t('여기에는 만들 수 없습니다.', 'A folder cannot be made here.')
+            : status === 409 ? t('같은 이름이 이미 있어 만들지 않았습니다. 목록에서 열거나 다른 이름을 쓰세요.', 'That name already exists, so nothing was created. Open it from the list or use another name.')
+              : status === 410 ? t('요청이나 폴더 정보가 만료됐습니다. 목록을 새로 불러왔으니 다시 만드세요.', 'The request or folder details expired. The list was reloaded; create it again.')
+                : status === 503 ? t('지금은 PC가 폴더를 만들 수 없습니다. PC가 온라인인지 확인하고 잠시 후 다시 시도하세요.', 'The PC cannot create folders right now. Check that it is online and try again shortly.')
+                  : t('폴더를 만들지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not create the folder. Wait a moment and try again.'));
+    }
+    if (!folder) {
+      if (invalid) s.nfInput.setAttribute('aria-invalid', 'true');
+      nfNote(message);
+      if (refresh) {
+        fs.cache.delete(parent.id);
+        loadFolders(true);
+      } else paintFolders();
+      back(s.nfInput, false);
+      return;
+    }
+    nf.draft = null;
+    nf.open = false;
+    s.nfInput.value = '';
+    nfNote('');
+    fs.cache.delete(parent.id);
+    chooseFolder(folder, true);
+  }
+
+  // A folder becomes a project: the sheet hands over to the room picker for that folder, where the
+  // main room opens or a named room is made. item is the open folder or one of its subfolders.
+  function chooseFolder(item, created = false) {
+    if (!item?.id || !fs.host || fs.loading || folderLocked()) return;
+    const host = hostNow();
+    const parents = item.id === folderAt().id ? fs.stack.slice(0, -1) : fs.stack;
+    const trail = trailOf(parents);
+    const key = projectKey(host.id, item.id);
+    learnProject(key, item.name, trail);
+    const opener = folderSheet.opener;
+    folderSheet.opener = null;
+    folderSheet.dialog.close();
+    openRooms(host, { id: item.id, name: item.name, folder: true, trail }, opener,
+      created ? t('‘' + item.name + '’ 폴더를 만들었습니다. 방을 고르세요.', 'Created folder ‘' + item.name + '’. Choose a room.')
+        : t('‘' + item.name + '’ 폴더를 엽니다. 방을 고르세요.', 'Opening folder ‘' + item.name + '’. Choose a room.'));
+  }
+
+  // ----- deleted folders, offered again only inside ‘Add project’ -----
+
+  function paintRemoved() {
+    const s = folderSheet;
+    if (!s || !fs.host) return;
+    if (!s.removed) {
+      const box = create('section', 'folder-removed');
+      box.setAttribute('aria-labelledby', 'fleet-removed-title');
+      const head = create('h3', 'sheet-sub', t('삭제한 프로젝트', 'Deleted projects'));
+      head.id = 'fleet-removed-title';
+      const hint = create('p', 'hint folder-removed-hint', t('다시 추가하면 새 프로젝트로 시작하며, 예전 방과 기록은 돌아오지 않습니다.',
+        'Adding one again starts a new project; its old rooms and messages do not come back.'));
+      const items = create('ul', 'folder-list folder-removed-list');
+      items.setAttribute('aria-labelledby', head.id);
+      const off = create('p', 'hint folder-removed-off', t('다시 추가하려면 ‘작업 지시와 승인’ 권한이 있는 기기를 쓰세요.', 'Adding one again needs a device with ‘Assign and approve’ access.'));
+      box.append(head, hint, items, off);
+      s.body.append(box);
+      s.removed = { box, items, off };
+    }
+    const r = s.removed;
+    const host = hostNow();
+    const shown = fs.stack.length === 1 && !fs.loading ? host.excludedProjects || [] : [];
+    r.box.hidden = !shown.length;
+    r.off.hidden = canManage();
+    sync(r.items, shown.map(p => ({ key: p.id, id: p.id, name: p.name })), () => {
+      const li = create('li', 'folder-row folder-removed-row');
+      const name = create('span', 'folder-removed-name');
+      const add = button('folder-pick folder-readd', t('다시 추가…', 'Add again…'));
+      add.setAttribute('aria-haspopup', 'dialog');
+      add.addEventListener('click', () => li.item && readdFromFolders(li.item));
+      li.append(name, add);
+      li.parts = { name, add };
+      return li;
+    }, (li, item) => {
+      li.item = item;
+      setText(li.parts.name, item.name);
+      li.parts.add.hidden = !canManage();
+      li.parts.add.disabled = folderLocked();
+      setAttr(li.parts.add, 'aria-label', t('‘' + item.name + '’ 새 프로젝트로 다시 추가', 'Add ‘' + item.name + '’ again as a new project'));
+    });
+  }
+  function readdFromFolders(item) {
+    if (!folderSheet || !fs.host || folderLocked() || !canManage()) return;
+    const host = hostNow();
+    const opener = folderSheet.opener;
+    folderSheet.opener = null;
+    folderSheet.dialog.close();
+    openProjectSheet(host, { id: item.id, name: item.name, folder: true, trail: '' }, 'restore', opener);
+  }
+
+  return { repaint: repaintFolders, close: closeFolders, opener: foldersOpener, clear: clearFolders, openFolders };
+}

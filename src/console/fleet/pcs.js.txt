@@ -1,0 +1,138 @@
+// The PC list and its poll: the PCs, their projects and the presets, for every screen that shows them. They are read and changed here alone.
+// What was changed on this page shows at once, also when the list cannot be read again, and no answer from before it counts any more.
+function createPcs({ dom, words, read, now, paintChooser }) {
+  const { lastOnly, projectTitle } = dom;
+  const { isWorkspace, workspaceName } = words;
+  const { readHosts, readPresets } = read;
+
+  const POLL = 30000, RETURN_GAP = 5000;
+  const reads = lastOnly();
+  let hosts = [], presets = [];
+  let state = 'idle'; // idle | loading | ready | error
+  let problem = null; // why the last read failed, if it did
+  let loader = null, poll = 0, loadedAt = 0;
+  let watching = () => {}; // draws the other screen that shows the PCs
+  let differed = ''; // the permission of a room on screen that the list did not have
+  const projectNames = new Map(); // hostId \0 projectId -> folder name learned while browsing
+  const projectTrails = new Map(); // hostId \0 projectId -> 'a › b', the folder's parents by name inside the allowed folders
+
+  const hostOf = id => hosts.find(h => h.id === id) || null;
+  const providerOf = (hostId, providerId) => hostOf(hostId)?.providers.find(p => p.id === providerId) || null;
+  const isPC = target => typeof target?.providerId === 'string' && target.providerId !== '';
+
+  function schedule(wait = POLL) {
+    clearTimeout(poll);
+    if (now.ctx && !document.hidden) poll = setTimeout(load, wait);
+  }
+
+  // Reads that come by themselves share one.
+  const load = () => now.ctx ? loader ||= readList(now.ctx) : Promise.resolve();
+  // Asked for by the owner, or something turned out to be different: an answer on its way may be from before that.
+  function reload() {
+    reads.changed();
+    return load();
+  }
+  // A room is read more often than this list. Its permission is that of its PC: when it is another one, the list is old. Asked once for each.
+  function compare(room) {
+    const h = hostOf(room?.hostId), other = h && h.permission !== room.permission ? h.id + ' ' + room.permission : '';
+    if (other && other !== differed) reload();
+    differed = other;
+  }
+  async function readList(mine) {
+    if (state !== 'ready') state = 'loading';
+    paintChooser();
+    try {
+      const data = await reads.ask(off => mine.request('hosts', null, off));
+      if (!data) return;
+      if (data.ok !== true) throw new Error('Invalid hosts list');
+      hosts = readHosts(data.hosts);
+      presets = readPresets(data.presets);
+      state = 'ready';
+      problem = null;
+    } catch (err) {
+      if (err?.status === 401) return mine.expired();
+      if (state !== 'ready') state = 'error';
+      problem = err;
+    }
+    loader = null;
+    loadedAt = Date.now();
+    follow();
+    schedule();
+  }
+  // Whatever shows the PCs: the chooser, the names of rooms and recipients (app.js) and Console settings (navigation.js).
+  function follow() {
+    paintChooser();
+    now.ctx.changed();
+    watching();
+  }
+
+  const latestHosts = () => state === 'ready' && !problem && Date.now() - loadedAt < POLL ? hosts : null;
+  function savedPresets(saved) {
+    presets = readPresets(saved);
+    reads.changed();
+  }
+  // A PC was disconnected, and with it go the presets for it.
+  function dropHost(hostId) {
+    hosts = hosts.filter(h => h.id !== hostId);
+    presets = presets.filter(p => p.hostId !== hostId);
+    reads.changed();
+    follow();
+    return load();
+  }
+  function clearHosts() {
+    clearTimeout(poll);
+    reads.drop();
+    loader = problem = null;
+    differed = '';
+    hosts = [];
+    presets = [];
+    state = 'idle';
+    projectNames.clear();
+    projectTrails.clear();
+  }
+
+  const projectKey = (hostId, projectId) => hostId + '\u0000' + projectId;
+  function projectName(hostId, projectId) {
+    if (isWorkspace(projectId)) return workspaceName();
+    const h = hostOf(hostId);
+    return h?.projects.find(p => p.id === projectId)?.name || h?.closedProjects.find(p => p.id === projectId)?.name ||
+      projectNames.get(projectKey(hostId, projectId)) || '';
+  }
+
+  // A project that was changed on this page, or turned out to be: where it stands now (open | closed | deleted), and its name.
+  function placeProject(hostId, projectId, state, name = '') {
+    reads.changed();
+    const h = hostOf(hostId);
+    if (!h) return;
+    const others = list => list.filter(p => p.id !== projectId);
+    h.projects = others(h.projects);
+    h.closedProjects = others(h.closedProjects);
+    if (state === 'open') h.excludedProjects = others(h.excludedProjects);
+    if (state !== 'deleted') h[state === 'open' ? 'projects' : 'closedProjects'].push({ id: projectId, name: projectTitle(name) });
+  }
+  // trail: '' when the folder stands at the top; left out, what is known of it stays.
+  function learnProject(key, name, trail) {
+    projectNames.set(key, projectTitle(name));
+    if (trail) projectTrails.set(key, trail);
+    else if (trail === '') projectTrails.delete(key);
+  }
+  function forgetNames(hostId, projectId) {
+    projectNames.delete(projectKey(hostId, projectId));
+    projectTrails.delete(projectKey(hostId, projectId));
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!now.ctx) return;
+    if (document.hidden) clearTimeout(poll);
+    // Back from This PC settings in another tab, its changes should show at once. An answer from the last few seconds is
+    // asked for again only after as many, so flipping between tabs does not repeat the same read.
+    else if (Date.now() - loadedAt < RETURN_GAP) schedule(RETURN_GAP);
+    else load();
+  });
+
+  return {
+    get hosts() { return hosts; }, get presets() { return presets; }, get state() { return state; }, get problem() { return problem; },
+    projectNames, projectTrails, hostOf, providerOf, isPC, load, reload, compare, latestHosts, savedPresets, dropHost, watch: draw => { watching = draw; },
+    clear: clearHosts, projectKey, projectName, placeProject, learnProject, forgetNames
+  };
+}

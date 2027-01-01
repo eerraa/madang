@@ -1,0 +1,471 @@
+/* 마당 콘솔 — 대화 이어가기·분기·새 대화 선택, 발췌 인계, 토큰 사용량. Uses the tokens in app.css. */
+
+/* ---------- compose: session choice ---------- */
+
+.session-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--sunken);
+}
+.session-bar[data-choice="resume"],
+.session-bar[data-choice="fork"] {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.session-note {
+  flex: 1 1 100%;
+  min-width: 0;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.session-bar[data-choice="resume"] .session-note,
+.session-bar[data-choice="fork"] .session-note { color: var(--ink); }
+
+.session-switch {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.session-choice {
+  min-height: 40px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 14px;
+  font-weight: 650;
+}
+.session-choice + .session-choice { border-left: 1px solid var(--line); }
+.session-choice:hover:not(:disabled) { background: var(--sunken); color: var(--ink); }
+.session-choice[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.session-choice[aria-pressed="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 86%, var(--ink));
+  color: var(--accent-ink);
+}
+.session-choice:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+.session-seed { margin-left: auto; }
+
+/* A chosen conversation that cannot take the chosen action: sending waits for the owner. */
+.session-bar[data-stuck="true"] {
+  border-color: var(--ask-line);
+  background: var(--ask-soft);
+}
+.session-bar[data-stuck="true"] .session-note { color: var(--ask); }
+
+/* One PC recipient's recent conversations. */
+.session-picker {
+  display: flex;
+  flex: 1 1 100%;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.session-picker[hidden] { display: none; }
+.session-picker-name {
+  flex: none;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink-2);
+}
+.session-picker select {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 40px;
+  font-size: 16px;
+  text-overflow: ellipsis;
+}
+
+.session-usage {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  flex: 1 1 100%;
+  min-width: 0;
+  font-size: 12px;
+}
+.session-usage[hidden] { display: none; }
+
+.session-help {
+  flex: 1 1 100%;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.session-help > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.session-help > summary:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.session-help > p {
+  margin: 4px 0 0;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 580px) {
+  .session-picker { flex-wrap: wrap; }
+  .session-picker-name { flex: 1 1 100%; }
+  .session-switch { flex: 1 1 100%; }
+  .session-choice { flex: 1 1 0; padding: 0 10px; }
+  .session-seed { margin-left: 0; }
+}
+
+/* ---------- history: branches, usage, excerpt handoff ---------- */
+
+#history > article[data-thread="fork"]::before,
+#history > article[data-thread="resume"]::before { background: var(--accent); }
+#history > article[data-thread="fork"]::before { border-radius: 2px; transform: rotate(45deg); }
+
+#history footer button[data-action="fork"] {
+  border-color: var(--accent-line);
+  border-style: dashed;
+  color: var(--accent);
+}
+
+#history .usage {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  font-size: 12px;
+}
+.usage-chip {
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.usage-context {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 14em;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.usage-meter {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 48px;
+  max-width: 160px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--sunken);
+  overflow: hidden;
+}
+.usage-meter > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--accent);
+}
+.usage-context[data-level="mid"] .usage-meter > span { background: var(--ask); }
+.usage-context[data-level="high"] .usage-meter > span { background: var(--danger); }
+.usage-context[data-level="high"] { color: var(--danger); }
+
+#history .card-tools {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: flex-start;
+  gap: 4px 6px;
+}
+#history .card-tools button {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 13px;
+  border-radius: 999px;
+}
+
+/* ---------- history: handover draft, result · acceptance · checks ---------- */
+
+.handover {
+  min-width: 0;
+  max-width: 100%;
+  font-size: 13px;
+}
+.handover[open] { flex: 1 1 100%; }
+.handover > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-weight: 600;
+  color: var(--ink-2);
+  cursor: pointer;
+  list-style: none;
+}
+.handover > summary::-webkit-details-marker { display: none; }
+.handover > summary::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+.handover[open] > summary::after { margin-top: 3px; transform: rotate(-135deg); }
+.handover > summary:hover { background: var(--sunken); color: var(--ink); }
+.handover > summary:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.handover[open] > summary { float: right; }
+.handover-box {
+  clear: both;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--sunken);
+}
+.handover-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#history .handover-list button.handover-pick {
+  max-width: 100%;
+  height: auto;
+  min-height: 36px;
+  padding: 6px 12px;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.verdict {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: 12px;
+}
+.verdict > span {
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.verdict > span[data-facet="result"] { color: var(--ok); }
+.verdict > span[data-facet="checks"] { border-style: dashed; color: var(--ink-3); }
+
+/* ---------- room tasks ---------- */
+
+.tasks-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 24px;
+  padding-bottom: 20px;
+  border-bottom: 1px solid var(--line);
+}
+.tasks-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+}
+.layout .tasks-head > h2 { margin-bottom: 0; }
+.tasks-head > .hint {
+  font-weight: 650;
+  color: var(--ink-2);
+}
+.tasks-legend { margin-top: -4px; }
+.stage-of { margin: 0 0 16px; }
+
+.task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  list-style: none;
+  font-size: 14px;
+  color: var(--ink-3);
+}
+/* Two lines for most tasks: the title, then what is known of it with the scope at its end. More only where the owner is needed. */
+.task {
+  min-width: 0;
+  padding: 7px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+}
+.task[data-tone="attention"] { border-left-color: var(--ask); }
+.task[data-tone="running"] { border-left-color: var(--accent); }
+.task[data-tone="closed"] { background: transparent; }
+.task-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0 8px;
+  margin-bottom: 1px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+.task-to { flex: none; max-width: 60%; }
+.task-head > .task-jump { flex: none; min-height: 28px; margin: -4px -6px -4px auto; }
+.task-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.task-title > span:first-child { font-weight: 500; color: var(--ink-3); }
+/* A participant's name: pressed, the history shows only what they wrote and were sent. */
+button.who {
+  min-height: 24px;
+  margin: -2px -4px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  font-size: 14px;
+  font-weight: 750;
+  line-height: inherit;
+  text-align: start;
+  text-decoration: underline dotted var(--ink-3);
+  text-underline-offset: 3px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+button.who:hover { background: var(--sunken); }
+button.who[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+/* The facts run on as one text, with the line of the scope behind them; the whole scope opens below. */
+.task-facts { display: inline; margin: 0 10px 0 0; font-weight: 650; color: var(--ink-2); overflow-wrap: anywhere; }
+.task-facts > div:not(:last-child)::after { content: "\a0· "; color: var(--ink-3); }
+.task-facts :is(div, dt, dd) { display: inline; margin: 0; }
+/* What a fact is called is spoken, and written only where its value does not say it. */
+.task-facts > div:not([data-facet="needs"], [data-facet="added"]) > dt { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.task-facts dt::after { content: ": "; }
+.task-facts > div[data-tone="ok"] dd { color: var(--ok); }
+.task-facts > div[data-tone="wait"] dd { color: var(--ask); }
+/* What a worker may do and what for, on a card and in the history: a line that opens. */
+.task-scope { display: contents; font-size: 13px; line-height: 1.5; color: var(--ink-2); }
+.task-scope > summary { display: inline flow-root list-item; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; cursor: pointer; }
+.task-scope > summary:hover { color: var(--ink); }
+.task-scope strong { font-weight: 650; color: var(--ink-3); }
+.task-scope[open] > summary > span { display: none; }
+.task-scope::details-content { display: block; }
+.task-scope > p { margin: 2px 0 4px; overflow-wrap: anywhere; }
+/* The parts of a lead's task: one line each, its report behind it. */
+.task-parts { margin-top: 6px; }
+.task-parts > h3 { margin: 2px 0; font-size: 12px; font-weight: 650; color: var(--ink-3); }
+.task-parts > ul { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.task-parts li + li { border-top: 1px solid var(--line); }
+.task-parts summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1.1fr) minmax(0, 2fr) minmax(0, 1.4fr) auto;
+  align-items: baseline;
+  gap: 2px 10px;
+  min-height: 36px;
+  padding: 8px 10px;
+  font-size: 13px;
+  line-height: 1.45;
+  cursor: pointer;
+  list-style: none;
+}
+.task-parts summary::-webkit-details-marker { display: none; }
+.task-parts summary > span { min-width: 0; overflow-wrap: anywhere; }
+.part-n { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.part-who { font-weight: 650; }
+.part-what { color: var(--ink-2); }
+.part-state { font-weight: 650; color: var(--ink-2); text-align: end; }
+.task-parts summary::after { content: ""; width: 6px; height: 6px; align-self: center; border: solid var(--ink-3); border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); }
+.task-parts details[open] > summary::after { transform: translateY(2px) rotate(-135deg); }
+.task-parts li[data-state="done"] .part-state { color: var(--ok); }
+.task-parts li:is([data-state="declined"], [data-state="refused"], [data-state="ended"], [data-state="uncertain"]) .part-state { color: var(--ask); }
+.task-parts pre { max-height: 40vh; margin: 0 10px 8px; padding: 8px 10px; overflow: auto; border-radius: 8px; background: var(--surface); font: inherit; font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-parts details > button { margin: 0 10px 8px; }
+/* What to do next, with the buttons for it. */
+.task-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 4px; }
+.task-foot:not(:has(> .task-next:not([hidden]), > .task-actions > button:not([hidden]))) { display: none; }
+.task-next {
+  flex: 1 1 24em;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.task-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-inline-start: auto;
+}
+.task-actions button { min-height: 36px; }
+.task-actions:not(:has(> button:not([hidden]))) { display: none; }
+button.tasks-more { align-self: flex-start; }
+
+@media (max-width: 580px) {
+  /* One short button still stands beside its text. */
+  .task-next { flex-basis: 10em; }
+  .task-actions { margin-inline-start: 0; }
+  .task-head { flex-wrap: wrap; }
+  .task-head > .task-title { flex: 1 1 100%; order: 1; }
+  .task-head > .task-jump { min-height: 40px; margin-block: -8px; }
+  button.who { min-height: 32px; margin-block: -6px; }
+  .task-parts summary { grid-template-columns: auto minmax(0, 1fr) auto; min-height: 44px; }
+  .task-parts summary::after { grid-column: 3; grid-row: 1; }
+  .part-what, .part-state { grid-column: 2; text-align: start; }
+  .handover[open] > summary { float: none; }
+}
+
+@media (forced-colors: active) {
+  .session-choice[aria-pressed="true"] { background: Highlight; color: HighlightText; }
+  .usage-meter { border: 1px solid CanvasText; }
+  .usage-meter > span { background: Highlight; }
+  .task, .handover-box, .target-facts li, .verdict > span { border: 1px solid CanvasText; }
+  .task[data-tone="attention"], .task[data-tone="running"] { border-left: 4px solid Highlight; }
+}

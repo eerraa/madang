@@ -1,0 +1,197 @@
+// Files that go with a text. A chosen one stays in the browser until the text is sent. Then the room’s PC saves it in the project folder.
+function createFiles({ dom, words, notice, http, access, drafts, now, hold, release, controls, dotScopeOf, refresh, signedOut }) {
+  const { $, t, codeText, create, setText, sync } = dom;
+  const { deviceText, expired } = words;
+  const { tell } = notice;
+  const { Rejection, request } = http;
+  const { viewOnly } = access;
+  const { filesOf, adding } = drafts;
+  const body = $('body');
+
+  // A chosen file stays in the browser until the message is sent. Then the room's PC saves it in the project folder, and the
+  // message ends with its path there, which a PC agent and a Dot worker read in the same way.
+  const attachAdd = $('attach-add'), attachInput = $('attach-input'), attachList = $('attach-list'), attachNote = $('attach-note');
+  const sizeText = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+  function fileName(name) {
+    // A name that Windows can keep, also once it is cut. A Mac writes Korean letters apart.
+    const kept = s => s.replace(/[.\s]+$/, '').replace(/^(?=(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)[0-9¹²³])\s*(?:\.|$))/i, '_');
+    let clean = kept(name.normalize('NFC').replace(/[<>:"/\\|?*\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, '_').trim());
+    if (clean.length > 120) {
+      const dot = clean.lastIndexOf('.'), end = dot > 0 && clean.length - dot <= 16 ? clean.slice(dot) : '';
+      clean = kept(clean.slice(0, 120 - end.length).replace(/\p{Cs}$/u, '')) + end;
+    }
+    return clean || 'file';
+  }
+  // What keeps this room from taking a file now: '' or a sentence.
+  const attachRefused = () => now.room?.attach?.refused ? deviceText(now.room.attach.refused) || codeText(now.room.attach.refused) : '';
+  function addFiles(list) {
+    if (!list.length || now.busy || now.pending || !now.room || viewOnly()) return;
+    const no = attachRefused();
+    if (no) return tell(no);
+    const { bytes, count } = now.room.attach, left = [], files = filesOf();
+    for (const file of list) {
+      if (files.length >= count) { left.push(t('한 번에 ' + count + '개까지 첨부할 수 있습니다.', 'Up to ' + count + ' files can be attached at once.')); break; }
+      if (!file.size) left.push(t(file.name + ': 빈 파일이거나 폴더입니다.', file.name + ': an empty file or a folder.'));
+      else if (file.size > bytes) left.push(t(file.name + ': ' + sizeText(bytes) + '까지 첨부할 수 있습니다. 큰 파일은 PC에 두고 그 위치를 적으세요.',
+        file.name + ': files up to ' + sizeText(bytes) + ' can be attached. Keep a larger one on the PC and write where it is.'));
+      else files.push({ file, id: '', path: '', name: fileName(file.name), sent: 0 });
+    }
+    tell(left.join(' '));
+    controls();
+  }
+  function paintFiles(locked) {
+    const files = filesOf(), no = attachRefused();
+    $('attach').hidden = !now.job || viewOnly();
+    attachAdd.disabled = locked || !now.room?.attach;
+    attachAdd.title = no || t('그림이나 문서를 골라 지시와 함께 보냅니다. 입력창에 끌어다 놓거나 붙여넣어도 됩니다.',
+      'Choose pictures or documents to send with the instruction. You can also drop or paste them into the text box.');
+    attachList.hidden = attachNote.hidden = !files.length;
+    setText(attachNote, files.length ? t('보내면 이 방 PC의 프로젝트 폴더 안 .madang-files에 저장되고, 저장된 위치가 글 끝에 붙습니다. 저절로 지워지지 않습니다.',
+      'When you send, each file is saved in .madang-files in this room’s project folder on the PC, and its path is added to the end of your text. It is not deleted by itself.') : '');
+    sync(attachList, files.map((f, i) => ({ f, i })), x => x.f.name + x.i, () => {
+      const li = create('li'), name = create('span'), size = create('span'), drop = create('button');
+      name.className = 'attach-name';
+      size.className = 'attach-size';
+      drop.type = 'button';
+      drop.className = 'quiet small';
+      drop.textContent = t('빼기', 'Remove');
+      drop.addEventListener('click', () => {
+        if (now.busy || now.pending) return;
+        filesOf().splice(li.at, 1);
+        controls();
+        // On to the file that took its place, else to the one before it.
+        (attachList.children[Math.min(li.at, attachList.childElementCount - 1)]?.lastChild || attachAdd).focus({ preventScroll: true });
+      });
+      li.append(name, size, drop);
+      return li;
+    }, (li, { f, i }) => {
+      li.at = i;
+      const [name, size, drop] = li.children;
+      setText(name, f.name);
+      setText(size, f.path ? t('PC에 저장됨', 'Saved on the PC') : f.sent ? Math.min(99, Math.floor(f.sent / f.file.size * 100)) + '%' : sizeText(f.file.size));
+      drop.disabled = locked;
+      drop.setAttribute('aria-label', t(f.name + ' 빼기', 'Remove ' + f.name));
+    });
+  }
+  // One lost answer does not lose the file: every step can be repeated with the same content.
+  async function fileStep(payload) {
+    for (let i = 0; ; i++) try {
+      return await request('file', payload);
+    } catch (err) {
+      if (i > 2 || err instanceof Rejection && (err.status < 500 && err.status !== 408 || err.code.startsWith('file_'))) throw err;
+      await new Promise(resolve => setTimeout(resolve, 800 * (i + 1)));
+    }
+  }
+  async function sendFile(f) {
+    f.id ||= crypto.randomUUID();
+    f.sent = 0;
+    let state = await fileStep({ op: 'start', id: f.id, job: now.job, name: f.name, size: f.file.size });
+    const size = state.part, count = Math.ceil(f.file.size / size);
+    let next = 0;
+    const lane = async () => {
+      while (next < count && state.pending) {
+        const n = next++;
+        let bytes;
+        try { bytes = new Uint8Array(await f.file.slice(n * size, (n + 1) * size).arrayBuffer()); }
+        catch { throw new Rejection(0, 'file_unreadable'); }
+        let text = '';
+        for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        const answer = await fileStep({ op: 'part', id: f.id, n, data: btoa(text) });
+        if (!answer.pending) state = answer;
+        f.sent += bytes.length;
+        paintFiles(true);
+      }
+    };
+    await Promise.all([lane(), lane(), lane(), lane()]);
+    for (const until = Date.now() + 60_000; state.pending;) {
+      if (Date.now() > until) throw new Rejection(0, 'file_no_answer');
+      await new Promise(resolve => setTimeout(resolve, 600));
+      state = await fileStep({ op: 'check', id: f.id });
+    }
+    if (!state.path) throw new Rejection(0, state.error || 'file_failed');
+    f.path = state.path;
+  }
+  // The longest text the server takes: MAX_BODY (src/mail/core.ts), and for an addition ADDED_MAX (src/dot/look.ts). Longer, it is not
+  // sent, and the owner reads by how much.
+  const LONGEST = 16384;
+  const ADDED_MAX = 4096;
+  function fits(text, paths = false) {
+    const over = new TextEncoder().encode(text).length - (adding() ? ADDED_MAX : LONGEST), ko = over + '바이트(한글 ' + Math.ceil(over / 3) + '자쯤) 깁니다. ';
+    if (over <= 0) return text;
+    tell(paths ? t('보내지 않았습니다. 글 끝에 붙는 첨부 위치까지 합치면 ' + ko + '글을 줄이거나 첨부를 빼세요.',
+      'Not sent. With the paths of its files at the end the text is ' + over + ' bytes too long. Shorten it or remove a file.')
+      : t('보내지 않았습니다. 글이 ' + ko + '줄여서 다시 보내세요.', 'Not sent. The text is ' + over + ' bytes too long. Shorten it and send again.'));
+    return null;
+  }
+  // The text to send with the paths of its files, or null when it is too long or one of them did not arrive.
+  async function withFiles() {
+    const files = filesOf(), alone = fits(body.value);
+    if (!files.length || alone === null) return alone;
+    // What was pressed: a text for these recipients. Whoever is picked while the files are on their way gets nothing.
+    const recipients = () => JSON.stringify([now.draft.mode, now.draft.dot, dotScopeOf(), [...now.draft.selected]]);
+    const written = body.value, room = now.job, to = recipients();
+    if (files.some(f => !f.path)) {
+      hold();
+      tell(t('파일을 PC로 보내고 있습니다…', 'Sending the files to the PC…'));
+      let failed = '';
+      for (const f of files) if (!f.path) try {
+        await sendFile(f);
+      } catch (err) {
+        // A new attempt starts over.
+        f.id = '';
+        f.sent = 0;
+        if (err.status === 401) { release(); signedOut(expired); return null; }
+        failed = f.name + ': ' + (deviceText(err.code) || codeText(err.code) || t('파일을 보내지 못했습니다. 연결을 확인하고 다시 보내세요.',
+          'The file could not be sent. Check the connection and send again.'));
+        break;
+      }
+      release();
+      if (!now.csrf) return null;
+      if (failed) {
+        refresh();
+        tell(failed);
+        return null;
+      }
+      // Something may have been said in the room meanwhile, and the server takes only an instruction that knows of it.
+      await refresh(true);
+      if (!now.csrf) return null;
+      if (now.job !== room || body.value !== written || filesOf() !== files || recipients() !== to) {
+        tell(t('파일을 보내는 사이 내용이나 받는 대상이 바뀌어 보내지 않았습니다. 확인하고 다시 보내세요.',
+          'Not sent: the text or the recipients changed while the files were on their way. Check them and send again.'));
+        return null;
+      }
+    }
+    return fits(written.trimEnd() + '\n\n' + t('첨부 파일:', 'Attached files:') + '\n' + files.map(f => '- ' + f.path).join('\n'), true);
+  }
+  attachAdd.addEventListener('click', () => {
+    const no = attachRefused();
+    if (no) return tell(no);
+    attachInput.click();
+  });
+  attachInput.addEventListener('change', () => {
+    addFiles([...attachInput.files]);
+    attachInput.value = '';
+  });
+  body.addEventListener('paste', event => {
+    const files = [...event.clipboardData?.files || []];
+    // A copied table carries a picture of itself along with its text: the text is what was meant.
+    if (!files.length || event.clipboardData.types.includes('text/plain')) return;
+    event.preventDefault();
+    addFiles(files);
+  });
+  const carriesFiles = event => !!event.dataTransfer?.types.includes('Files');
+  $('compose').addEventListener('dragover', event => {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    $('compose').dataset.drop = 'true';
+  });
+  $('compose').addEventListener('dragleave', event => { if (!$('compose').contains(event.relatedTarget)) $('compose').dataset.drop = ''; });
+  $('compose').addEventListener('drop', event => {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    $('compose').dataset.drop = '';
+    addFiles([...event.dataTransfer.files]);
+  });
+
+  return { paintFiles, withFiles };
+}

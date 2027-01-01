@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Preserve the original indentation of the notices supplied by Node.js.
+licenses/node-v*.txt whitespace=-space-before-tab

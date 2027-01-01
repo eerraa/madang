@@ -1,0 +1,666 @@
+// The project sheet: rename, close, reopen, delete, and adding a deleted project back.
+function createProjects({
+  dom, read, pcs, roomlist, now, paintChooser, closeSheets, roomsOpener, openRooms, foldersOpener, unfoldClosed, focusProject
+}) {
+  const { EN, t, create, setText, setAttr, button, sync, whenBack, lastOnly, text, fold, openDialog, explain, makeSheet, projectTitle } = dom;
+  const { tally } = read;
+  const { projectNames, hostOf, projectKey, placeProject, learnProject, forgetNames, reload: loadHosts } = pcs;
+  const { remember, forgetRoomsOf, canManage, refreshOpen } = roomlist;
+
+  // ---------- managing projects: rename, close, reopen, delete, add a deleted folder back ----------
+  // POST project-manage { action: 'inspect', hostId, projectId } answers { ok, hostId, projectId, name,
+  // state: open | closed, revision, rooms, questions, openQuestions, instructions, waiters, active, defaultJob? }. A change
+  // sends { action: rename | close | reopen | delete, hostId, projectId, expectedName, revision, name?,
+  // force? } after a fresh inspect and answers { ok }. force is sent only after the outstanding work was
+  // shown and explicitly confirmed. POST project { hostId, projectId, restore: true } adds a deleted folder
+  // back as a new project. madang never deletes files on the PC, and nothing here says it does.
+  // On success ctx.projectChanged(hostId, projectId, action) runs, action = rename | close | reopen |
+  // delete | restore; the host list is reloaded here and the chooser stays open.
+
+  const PROJECT_NAME_MAX = 120;
+  const projectNameOf = value => typeof value === 'string' ? value.normalize('NFC').trim().replace(/\s+/g, ' ') : '';
+  const questionsOf = (info, mode) => mode === 'close' ? info.openQuestions : info.questions;
+  const pendingOf = (info, mode) => info ? questionsOf(info, mode) + info.instructions + info.waiters : 0;
+  function projectChanged(mine, hostId, projectId, action) {
+    let handled = false;
+    try {
+      if (typeof mine?.projectChanged === 'function') {
+        handled = true;
+        mine.projectChanged(hostId, projectId, action)?.catch?.(() => {});
+      }
+    } catch { /* app.js catches up on its next poll */ }
+    if (!handled) refreshOpen(mine);
+    mine?.changed?.();
+  }
+  // After a project_deleted answer: offer adding it back. False when this device may not.
+  function offerRestore(mine, host, project) {
+    if (now.ctx !== mine || !canManage()) return false;
+    placeProject(host.id, project.id, 'deleted');
+    forgetRoomsOf(host.id, project.id);
+    const opener = roomsOpener() || foldersOpener();
+    // After openProject has settled, so the sheet opens on a calm page.
+    queueMicrotask(() => {
+      closeSheets();
+      if (!openProjectSheet(hostOf(host.id) || host, project, 'restore', opener,
+        t('‘' + project.name + '’은(는) 마당에서 삭제된 프로젝트입니다.', '‘' + project.name + '’ was deleted from madang.'))) mine.tell(
+        t('이 프로젝트는 마당에서 삭제됐습니다. ‘프로젝트 추가’에서 다시 추가할 수 있습니다.', 'This project was deleted from madang. Add it again from ‘Add project’.'));
+      paintChooser();
+    });
+    loadHosts();
+    return true;
+  }
+
+  // ----- the project sheet: one menu, then one step at a time -----
+
+  let projectSheet = null;
+  // mode: menu | rename | close | reopen | delete | restore; phase: checking | ready | error.
+  // direct: opened straight into a step (no menu to go back to); gone: the project no longer exists.
+  const reads = lastOnly();
+  const pm = { busy: false, host: null, project: null, from: 'open', mode: 'menu', direct: false, phase: '', info: null, note: '', tone: 'ok', gone: false, back: '' };
+
+  function buildProjectSheet() {
+    const s = makeSheet('fleet-project', true);
+    s.dialog.classList.add('project-sheet');
+    s.title.tabIndex = -1;
+    const step = create('h3', 'room-manage-title pm-step');
+    step.id = 'fleet-project-step';
+    step.tabIndex = -1;
+    const status = create('p', 'pm-status');
+    status.id = 'fleet-project-status';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    const facts = create('ul', 'room-facts pm-facts');
+    const counts = create('ul', 'room-counts pm-counts');
+    counts.setAttribute('aria-label', t('프로젝트 상태', 'Project status'));
+    const menu = create('div', 'pm-menu');
+    menu.setAttribute('role', 'group');
+    menu.setAttribute('aria-label', t('프로젝트 관리', 'Manage project'));
+    const act = (cls, label, sub, run) => {
+      const b = button('pm-act ' + cls);
+      b.append(create('span', 'pm-act-label', label), create('span', 'pm-act-sub', sub));
+      b.addEventListener('click', run);
+      return b;
+    };
+    const renameAct = act('pm-act-rename', t('이름 바꾸기', 'Rename'), t('마당에 보이는 이름만 바뀝니다', 'Changes only the name shown in madang'), () => goStep('rename'));
+    const closeAct = act('pm-act-close', t('프로젝트 닫기…', 'Close project…'), t('모든 방을 함께 닫습니다. 나중에 다시 열 수 있습니다', 'Closes all its rooms together; reopen any time'), () => goStep('close'));
+    const reopenAct = act('pm-act-reopen', t('다시 열기…', 'Reopen…'), t('프로젝트 목록으로 되돌립니다', 'Brings it back to the project list'), () => goStep('reopen'));
+    const deleteAct = act('pm-act-delete', t('영구 삭제…', 'Delete permanently…'), t('마당에서 방과 기록을 지웁니다. PC 파일은 그대로입니다', 'Erases its rooms and messages from madang; PC files stay'), () => goStep('delete'));
+    menu.append(renameAct, closeAct, reopenAct, deleteAct);
+
+    const renameBox = create('div', 'pm-field');
+    const renameLabel = create('label', 'field', t('새 이름', 'New name'));
+    renameLabel.htmlFor = 'fleet-project-rename';
+    const input = create('input', 'room-name-input');
+    Object.assign(input, { type: 'text', id: 'fleet-project-rename', maxLength: PROJECT_NAME_MAX, autocomplete: 'off', spellcheck: false });
+    input.setAttribute('enterkeyhint', 'done');
+    input.setAttribute('aria-describedby', 'fleet-project-rename-hint fleet-project-status');
+    const renameHint = create('p', 'hint', t('마당에 보이는 이름만 바뀝니다. PC의 폴더 이름, 방과 기록은 그대로입니다. 1–' + PROJECT_NAME_MAX + '자.',
+      'Only the name shown in madang changes. The folder on the PC, its rooms and messages stay as they are. 1–' + PROJECT_NAME_MAX + ' characters.'));
+    renameHint.id = 'fleet-project-rename-hint';
+    renameBox.append(renameLabel, input, renameHint);
+
+    const warn = create('p', 'room-warn pm-warn');
+    warn.id = 'fleet-project-warn';
+    const ack = create('label', 'check pm-ack');
+    const ackBox = create('input');
+    Object.assign(ackBox, { type: 'checkbox', id: 'fleet-project-ack' });
+    ackBox.setAttribute('aria-describedby', warn.id);
+    const ackText = create('span');
+    ack.append(ackBox, ackText);
+
+    const typedBox = create('div', 'pm-field');
+    const typedLabel = create('label', 'field', t('확인을 위해 프로젝트 이름을 그대로 입력하세요', 'To confirm, type the project name exactly'));
+    typedLabel.htmlFor = 'fleet-project-typed';
+    const expect = create('p', 'pm-expect');
+    expect.id = 'fleet-project-expect';
+    const expectName = create('strong', 'pm-expect-name');
+    expect.append(document.createTextNode(t('입력할 이름: ', 'Name to type: ')), expectName);
+    const typed = create('input', 'room-name-input');
+    Object.assign(typed, { type: 'text', id: 'fleet-project-typed', maxLength: PROJECT_NAME_MAX * 2, autocomplete: 'off', spellcheck: false });
+    typed.setAttribute('autocapitalize', 'off');
+    typed.setAttribute('autocorrect', 'off');
+    typed.setAttribute('enterkeyhint', 'done');
+    typed.setAttribute('aria-describedby', 'fleet-project-expect fleet-project-status');
+    typedBox.append(typedLabel, expect, typed);
+
+    s.body.append(step, status, facts, counts, menu, renameBox, warn, ack, typedBox);
+    s.foot.classList.add('pm-foot');
+    const back = button('quiet pm-back', '', () => leaveStep());
+    const recheck = button('pm-recheck', t('다시 확인', 'Check again'), () => inspectProject());
+    const go = create('button', 'primary pm-go');
+    go.type = 'submit';
+    s.foot.append(back, recheck, go);
+    Object.assign(s, { step, status, facts, counts, menu, renameAct, closeAct, reopenAct, deleteAct, renameBox, input, warn, ack, ackBox, ackText, typedBox, expectName, typed, back, recheck, go });
+
+    const calm = field => () => {
+      field.removeAttribute('aria-invalid');
+      if (!pm.busy && pm.tone === 'error') pmNote('');
+      paintProject();
+    };
+    input.addEventListener('input', calm(input));
+    typed.addEventListener('input', calm(typed));
+    ackBox.addEventListener('change', calm(ackBox));
+    s.shell.addEventListener('submit', event => {
+      event.preventDefault();
+      submitProject();
+    });
+    // Escape steps back to the menu first; a request in flight keeps the sheet open.
+    s.dialog.addEventListener('cancel', event => {
+      if (pm.busy) event.preventDefault();
+      else if (pm.mode !== 'menu' && !pm.direct) {
+        event.preventDefault();
+        leaveStep();
+      }
+    });
+    s.dialog.addEventListener('close', () => {
+      if (s.dialog.open) return;
+      reads.drop();
+      pm.busy = false;
+      pm.host = pm.project = pm.info = null;
+      clearProjectFields();
+      const opener = s.opener;
+      s.opener = null;
+      if (opener?.isConnected && !opener.closest('[hidden]')) opener.focus({ preventScroll: true });
+    });
+    return s;
+  }
+
+  function pmNote(message, tone = 'error') {
+    pm.note = message;
+    pm.tone = tone;
+  }
+  function clearProjectFields() {
+    const s = projectSheet;
+    if (!s) return;
+    s.input.value = '';
+    s.typed.value = '';
+    s.ackBox.checked = false;
+    for (const field of [s.input, s.typed, s.ackBox]) field.removeAttribute('aria-invalid');
+  }
+  const typedProject = () => projectSheet ? projectNameOf(projectSheet.typed.value) : '';
+  const viewingProject = () => !!pm.host && now.room?.hostId === pm.host.id && now.room?.projectId === pm.project?.id;
+
+  // host, project: as on the card ({ id, name, folder?, trail? }). Resolves nothing; returns false when
+  // this device may not manage projects or another dialog is open.
+  function openProjectSheet(host, project, mode = 'menu', opener = null, lead = '') {
+    if (!now.ctx || !host || !project?.id || !canManage() || openDialog()) return false;
+    projectSheet ||= buildProjectSheet();
+    const h = hostOf(host.id) || host;
+    const from = h.closedProjects?.some(p => p.id === project.id) ? 'closed' : 'open';
+    reads.drop();
+    Object.assign(pm, {
+      busy: false, host: h, project: { ...project }, from, mode, direct: mode !== 'menu', info: null,
+      phase: mode === 'restore' ? 'ready' : 'checking', gone: false, back: ''
+    });
+    pmNote(lead, 'caution');
+    clearProjectFields();
+    projectSheet.opener = opener || document.activeElement;
+    paintProject();
+    projectSheet.dialog.showModal();
+    if (mode === 'restore') (projectSheet.step.hidden ? projectSheet.title : projectSheet.step).focus();
+    else {
+      projectSheet.title.focus();
+      inspectProject(lead);
+    }
+    return true;
+  }
+
+  function readProjectInfo(result, hostId, projectId) {
+    if (result?.ok !== true || result.hostId !== hostId || result.projectId !== projectId ||
+      typeof result.revision !== 'string' || !result.revision || typeof result.name !== 'string') throw new Error('Invalid project answer');
+    return {
+      expectedName: result.name, name: projectTitle(text(result.name, PROJECT_NAME_MAX) || projectId),
+      state: result.state === 'closed' ? 'closed' : 'open', revision: result.revision,
+      rooms: tally(result.rooms), openRooms: tally(result.openRooms), leadRooms: tally(result.leadRooms), questions: tally(result.questions),
+      openQuestions: tally(result.openQuestions), instructions: tally(result.instructions),
+      waiters: tally(result.waiters), active: tally(result.active),
+      defaultJob: typeof result.defaultJob === 'string' ? result.defaultJob : ''
+    };
+  }
+
+  function projectProblem(err, action) {
+    const code = typeof err?.code === 'string' ? err.code : '';
+    const codes = {
+      project_changed: t('그사이 프로젝트가 바뀌었습니다. 다시 확인한 내용을 보고 정하세요.', 'The project changed meanwhile. Review the updated details and decide.'),
+      project_active: t('PC에서 이 프로젝트의 작업이 실행 중입니다. 작업이 끝난 뒤 다시 확인하세요.', 'A PC job of this project is running. Check again once it finishes.'),
+      project_pending: t('그사이 남은 일이 생겼습니다. 다시 확인한 내용을 보고 정하세요.', 'New outstanding work appeared meanwhile. Review the updated counts and decide.'),
+      project_unavailable: t('이 프로젝트를 찾을 수 없습니다. PC 목록을 새로 불러옵니다.', 'This project cannot be found. Reloading the PC list.'),
+      project_name_taken: t('이 PC에 같은 이름의 프로젝트가 이미 있습니다. 다른 이름을 쓰세요.', 'Another project on this PC already uses this name. Use another name.'),
+      project_closed: t('이 프로젝트는 이미 닫혀 있습니다.', 'This project is already closed.'),
+      project_deleted: t('이 프로젝트는 이미 삭제됐습니다. PC 목록을 새로 불러옵니다.', 'This project was already deleted. Reloading the PC list.'),
+      device_access: t('이 기기에는 프로젝트를 관리할 권한이 없습니다. ‘작업 지시와 승인’ 권한이 있는 기기에서 하세요.', 'This device cannot manage projects. Use a device with ‘Assign and approve’ access.')
+    };
+    if (Object.hasOwn(codes, code)) return codes[code];
+    if (err?.status === 403) return codes.device_access;
+    return explain(err, {
+      inspect: t('프로젝트 상태를 확인하지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not check the project. Wait a moment and try again.'),
+      rename: t('이름을 바꾸지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not rename the project. Wait a moment and try again.'),
+      close: t('프로젝트를 닫지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not close the project. Wait a moment and try again.'),
+      reopen: t('프로젝트를 다시 열지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not reopen the project. Wait a moment and try again.'),
+      delete: t('프로젝트를 삭제하지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not delete the project. Wait a moment and try again.'),
+      restore: t('프로젝트를 다시 추가하지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not add the project again. Wait a moment and try again.')
+    }[action]);
+  }
+
+  // The project is gone (deleted or unknown to the PC): only closing the sheet is left.
+  function closeProjectSheet() { if (projectSheet?.dialog.open) projectSheet.dialog.close(); }
+
+  function projectGone(mine, message, deleted) {
+    pm.gone = true;
+    pm.phase = 'error';
+    pm.info = null;
+    pmNote(message);
+    if (deleted) {
+      placeProject(pm.host.id, pm.project.id, 'deleted');
+      forgetRoomsOf(pm.host.id, pm.project.id);
+      paintChooser();
+      refreshOpen(mine);
+    }
+    loadHosts();
+  }
+
+  async function inspectProject(lead = '') {
+    const s = projectSheet;
+    if (!now.ctx || !s?.dialog.open || !pm.host || pm.busy || pm.mode === 'restore') return;
+    const mine = now.ctx, host = pm.host, id = pm.project.id, back = whenBack();
+    pm.phase = 'checking';
+    pm.info = null;
+    s.ackBox.checked = false;
+    s.typed.value = '';
+    pmNote(lead, 'caution');
+    paintProject();
+    try {
+      const info = await reads.ask(async off => readProjectInfo(await mine.request('project-manage', { action: 'inspect', hostId: host.id, projectId: id }, off), host.id, id));
+      if (!info) return;
+      pm.info = info;
+      pm.phase = 'ready';
+      pm.project.name = info.name;
+      pm.from = info.state;
+      // A step that no longer fits (closed or reopened elsewhere) gives way to the menu.
+      if ((pm.mode === 'close' && info.state === 'closed') || (pm.mode === 'reopen' && info.state === 'open')) {
+        pmNote(info.state === 'closed' ? t('이 프로젝트는 이미 닫혀 있습니다.', 'This project is already closed.') : t('이 프로젝트는 이미 열려 있습니다.', 'This project is already open.'), 'caution');
+        pm.mode = 'menu';
+        pm.direct = false;
+        loadHosts();
+      }
+    } catch (err) {
+      if (err?.status === 401) {
+        s.dialog.close();
+        mine.expired();
+        return;
+      }
+      const code = err?.code;
+      if (code === 'project_deleted' || code === 'project_unavailable') projectGone(mine, projectProblem(err, 'inspect'), code === 'project_deleted');
+      else {
+        pm.phase = 'error';
+        pmNote(projectProblem(err, 'inspect'));
+      }
+    }
+    paintProject();
+    back(stepTarget(), false);
+  }
+
+  // Where the focus belongs on this step.
+  function stepTarget() {
+    const s = projectSheet;
+    const shown = node => node && !node.hidden && !node.disabled && !node.closest('[hidden]');
+    let target = null;
+    if (pm.phase === 'error') target = shown(s.recheck) ? s.recheck : s.back;
+    else if (pm.phase === 'checking') target = s.title;
+    else if (pm.mode === 'menu') target = [pm.back && s[pm.back], s.renameAct, s.closeAct, s.reopenAct].find(shown);
+    else if (pm.mode === 'rename') target = s.input;
+    else if (pm.mode === 'delete' && shown(s.typedBox) && shown(s.typed)) target = shown(s.ack) ? s.ackBox : s.typed;
+    else if (shown(s.ack)) target = s.ackBox;
+    else target = shown(s.go) ? s.go : s.recheck;
+    return shown(target) ? target : s.step.hidden ? s.title : s.step;
+  }
+
+  function goStep(mode) {
+    if (pm.busy || pm.phase !== 'ready' || !pm.info) return;
+    pm.back = { rename: 'renameAct', close: 'closeAct', reopen: 'reopenAct', delete: 'deleteAct' }[mode] || '';
+    pm.mode = mode;
+    pmNote('');
+    clearProjectFields();
+    if (mode === 'rename') projectSheet.input.value = pm.info.name;
+    paintProject();
+    if (mode === 'rename') {
+      projectSheet.input.focus();
+      projectSheet.input.select();
+    } else projectSheet.step.focus();
+  }
+  function leaveStep() {
+    const s = projectSheet;
+    if (!s || pm.busy) return;
+    if (pm.mode === 'menu' || pm.direct || pm.gone) {
+      s.dialog.close();
+      return;
+    }
+    pm.mode = 'menu';
+    pmNote('');
+    clearProjectFields();
+    paintProject();
+    stepTarget().focus();
+  }
+
+  function paintProject() {
+    const s = projectSheet;
+    if (!s || !pm.host || !pm.project) return;
+    const host = hostOf(pm.host.id) || pm.host;
+    const { mode, info } = pm;
+    const name = info?.name || pm.project.name;
+    // Closing a project closes the rooms that are open. Those closed before stay as they are.
+    const open = info?.openRooms || 0;
+    const ready = pm.phase === 'ready' && (mode === 'restore' || !!info);
+    const closed = pm.from === 'closed';
+    const active = ready && !!info && info.active > 0 && (mode === 'close' || mode === 'delete');
+    const left = ready ? pendingOf(info, mode) : 0;
+    const outstanding = ready && !active && left > 0 && (mode === 'close' || mode === 'delete');
+    setText(s.title, name);
+    setText(s.lede, [host.title + (host.online ? '' : t(' · 오프라인', ' · offline')),
+      mode === 'restore' ? t('삭제한 프로젝트', 'Deleted project') : closed ? t('닫은 프로젝트', 'Closed project') : t('열린 프로젝트', 'Open project')].join(' · '));
+
+    const steps = {
+      rename: t('프로젝트 이름 바꾸기', 'Rename project'),
+      close: info && !open ? t('‘' + name + '’ 프로젝트를 닫을까요?', 'Close ‘' + name + '’?') : t('‘' + name + '’ 프로젝트와 모든 방을 닫을까요?', 'Close ‘' + name + '’ and all its rooms?'),
+      reopen: t('‘' + name + '’ 프로젝트를 다시 열까요?', 'Reopen ‘' + name + '’?'),
+      delete: t('‘' + name + '’ 프로젝트를 영구 삭제할까요?', 'Delete ‘' + name + '’ permanently?'),
+      restore: t('‘' + name + '’을(를) 새 프로젝트로 다시 추가할까요?', 'Add ‘' + name + '’ again as a new project?')
+    };
+    s.step.hidden = mode === 'menu';
+    setText(s.step, steps[mode] || '');
+
+    let status = pm.note, tone = pm.tone;
+    if (pm.phase === 'checking') {
+      status = (pm.note ? pm.note + ' ' : '') + t('프로젝트 상태를 확인하는 중…', 'Checking the project…');
+      tone = 'loading';
+    }
+    setText(s.status, status);
+    s.status.dataset.tone = tone;
+    s.status.hidden = !status;
+
+    const facts = [];
+    if (ready && mode === 'close') {
+      facts.push((open ? t('이 프로젝트의 열린 방 ' + open + '개를 닫습니다. ', 'Closes the ' + (open === 1 ? 'open room' : open + ' open rooms') + ' of this project. ')
+        : t('열린 방이 없어 프로젝트만 닫습니다. ', 'It has no open room, so only the project closes. ')) + t('대화 기록은 남고 파일은 바뀌지 않습니다.', 'Messages stay and no files change.'));
+      facts.push(t('프로젝트는 이 PC의 ‘닫은 프로젝트’로 옮겨지며 언제든 다시 열 수 있습니다.', 'The project moves to ‘Closed projects’ under this PC; reopen it any time.'));
+      if (viewingProject()) facts.push(t('지금 이 프로젝트의 방을 보고 있습니다. 닫으면 다른 방으로 옮깁니다.', 'You are viewing a room of this project; closing it moves you elsewhere.'));
+    } else if (ready && mode === 'reopen') {
+      facts.push(t('프로젝트 목록으로 되돌리며 저장된 대화 기록은 그대로입니다.', 'It returns to the project list; its saved messages are kept.'));
+    } else if (ready && mode === 'delete') {
+      const kept = info?.leadRooms || 0, erased = Math.max(0, (info?.rooms || 0) - kept);
+      const erasedText = EN ? erased + (erased === 1 ? ' room' : ' rooms') : '방 ' + erased + '개';
+      facts.push(erased || !kept ? t('되돌릴 수 없습니다. 이 프로젝트의 ' + erasedText + '와 대화 기록, 질문, 지시와 결과가 마당에서 영구히 지워집니다.',
+        'This cannot be undone. Its ' + erasedText + ' with their messages, questions, instructions and results are erased from madang for good.')
+        : t('되돌릴 수 없습니다.', 'This cannot be undone.'));
+      if (kept) facts.push(t('리드가 만든 방 ' + kept + '개는 지우지 않습니다. 닫고 연결만 끊으며 ‘전체 기록 보기’에 남습니다.',
+        (kept === 1 ? 'The room a lead made is' : 'The ' + kept + ' rooms a lead made are') + ' not erased: closed, disconnected and kept in Open full history.'));
+      facts.push(t('PC의 폴더와 파일은 지우지 않습니다.', 'Folders and files on the PC are not deleted.'));
+      if (closed) facts.push(t('닫은 프로젝트입니다. ‘닫은 프로젝트’ 목록에서도 사라집니다.', 'This project is closed; it also leaves ‘Closed projects’.'));
+      facts.push(t('같은 폴더는 나중에 ‘프로젝트 추가’에서 새 프로젝트로 다시 추가할 수 있습니다.', 'You can add the same folder again later from ‘Add project’ as a new project.'));
+      if (viewingProject()) facts.push(t('지금 이 프로젝트의 방을 보고 있습니다. 삭제하면 다른 방으로 옮깁니다.', 'You are viewing a room of this project; deleting it moves you elsewhere.'));
+    } else if (mode === 'restore') {
+      facts.push(t('새 프로젝트로 시작합니다. 예전 방과 대화 기록은 돌아오지 않습니다.', 'It starts as a new project; the old rooms and messages do not come back.'));
+      facts.push(t('PC의 폴더와 파일은 그대로입니다.', 'The folder and files on the PC are unchanged.'));
+    }
+    sync(s.facts, facts.map(f => ({ key: f, text: f })), () => create('li'), (li, f) => setText(li, f.text));
+    s.facts.hidden = !facts.length;
+
+    const showCounts = ready && !!info && ['menu', 'close', 'delete', 'reopen'].includes(mode);
+    const rows = showCounts ? [
+      ...(closed ? [] : [{ key: 'rooms', n: info.openRooms, label: t('열린 방', 'Open rooms') }]),
+      ...(closed || info.rooms > info.openRooms ? [{ key: 'closed', n: info.rooms - info.openRooms, label: t('닫힌 방', 'Closed rooms') }] : []),
+      { key: 'q', n: questionsOf(info, mode), label: t('답하지 않은 질문', 'Unanswered questions') },
+      { key: 'i', n: info.instructions, label: t('끝나지 않은 지시', 'Unfinished instructions') },
+      { key: 'w', n: info.waiters, label: t('대기 중인 에이전트', 'Waiting agents') },
+      ...(info.active ? [{ key: 'a', n: info.active, label: t('PC에서 실행 중인 작업', 'Jobs running on the PC') }] : [])
+    ] : [];
+    sync(s.counts, rows, () => {
+      const li = create('li');
+      li.append(create('span', 'room-count-label'), create('strong', 'room-count-n'));
+      return li;
+    }, (li, r) => {
+      setText(li.firstChild, r.label);
+      setText(li.lastChild, String(r.n));
+      li.dataset.zero = String(!r.n);
+      li.dataset.kind = r.key;
+    });
+    s.counts.hidden = !showCounts;
+
+    const menu = mode === 'menu' && ready && !pm.gone;
+    s.menu.hidden = !menu;
+    s.closeAct.hidden = closed;
+    s.reopenAct.hidden = !closed;
+    for (const b of [s.renameAct, s.closeAct, s.reopenAct, s.deleteAct]) b.disabled = pm.busy;
+
+    s.renameBox.hidden = mode !== 'rename' || !ready;
+    s.input.readOnly = pm.busy;
+
+    let warn = '';
+    if (active) warn = mode === 'delete'
+      ? t('PC에서 이 프로젝트의 작업 ' + info.active + '건이 실행 중이라 지금은 삭제할 수 없습니다. 작업이 끝난 뒤 다시 확인하세요.',
+        info.active + (info.active === 1 ? ' PC job of this project is' : ' PC jobs of this project are') + ' running, so it cannot be deleted now. Check again once they finish.')
+      : t('PC에서 이 프로젝트의 작업 ' + info.active + '건이 실행 중이라 지금은 닫을 수 없습니다. 작업이 끝난 뒤 다시 확인하세요.',
+        info.active + (info.active === 1 ? ' PC job of this project is' : ' PC jobs of this project are') + ' running, so it cannot be closed now. Check again once they finish.');
+    else if (outstanding) warn = mode === 'delete'
+      ? t('남은 일 ' + left + '건이 정리되지 않은 채 함께 지워집니다.', left + (left === 1 ? ' outstanding item is' : ' outstanding items are') + ' erased unresolved.')
+      : t('남은 일 ' + left + '건(질문·지시·대기)이 끝난 것으로 처리됩니다. 이미 PC에서 실행 중인 프로그램은 멈추지 않습니다.',
+        left + (left === 1 ? ' outstanding item' : ' outstanding items') + ' (questions, instructions, waits) will be ended. A program already running on the PC is not stopped.');
+    setText(s.warn, warn);
+    s.warn.hidden = !warn;
+    s.warn.dataset.tone = active ? 'block' : 'caution';
+    s.ack.hidden = !outstanding;
+    s.ackBox.disabled = pm.busy;
+    setText(s.ackText, mode === 'delete'
+      ? t('남은 일 ' + left + '건도 정리하지 않고 함께 삭제합니다', 'Also erase the ' + left + ' outstanding ' + (left === 1 ? 'item' : 'items') + ', unresolved')
+      : t('남은 일 ' + left + '건을 끝난 것으로 처리하고 닫습니다', 'End the ' + left + ' outstanding ' + (left === 1 ? 'item' : 'items') + ' and close'));
+
+    s.typedBox.hidden = mode !== 'delete' || !ready || active;
+    setText(s.expectName, name);
+    s.typed.readOnly = pm.busy;
+
+    const backLabel = mode === 'menu' || pm.gone ? t('닫기', 'Close') : pm.direct ? t('취소', 'Cancel') : t('뒤로', 'Back');
+    setText(s.back, backLabel);
+    s.back.disabled = s.close.disabled = pm.busy;
+    s.recheck.hidden = pm.gone || mode === 'restore' || !(pm.phase === 'error' || active);
+    s.recheck.disabled = pm.busy || pm.phase === 'checking';
+    const labels = {
+      rename: [t('이름 저장', 'Save name'), t('저장 중…', 'Saving…')],
+      close: [outstanding ? t('그래도 닫기', 'Close anyway') : t('프로젝트 닫기', 'Close project'), t('닫는 중…', 'Closing…')],
+      reopen: [t('프로젝트 다시 열기', 'Reopen project'), t('여는 중…', 'Reopening…')],
+      delete: [t('영구 삭제', 'Delete permanently'), t('삭제하는 중…', 'Deleting…')],
+      restore: [t('새 프로젝트로 추가', 'Add as new project'), t('추가하는 중…', 'Adding…')]
+    }[mode];
+    s.go.hidden = !labels || !ready || active || pm.gone;
+    s.go.disabled = pm.busy;
+    s.go.dataset.danger = String(mode === 'close' || mode === 'delete');
+    s.go.dataset.armed = String(armed());
+    setAttr(s.go, 'aria-busy', pm.busy ? 'true' : null);
+    if (labels) setText(s.go, pm.busy ? labels[1] : labels[0]);
+    setAttr(s.go, 'aria-label', labels && !pm.busy && mode !== 'rename' ? labels[0] + ' · ' + name : null);
+    s.foot.hidden = false;
+  }
+
+  // Whether the go button would act now; it stays pressable and says what is missing otherwise.
+  function armed() {
+    const s = projectSheet, info = pm.info;
+    if (!s || pm.phase !== 'ready' || pm.busy) return false;
+    if (pm.mode === 'restore') return true;
+    if (!info) return false;
+    if (pm.mode === 'rename') return !!projectNameOf(s.input.value) && projectNameOf(s.input.value) !== info.name;
+    if (pm.mode === 'reopen') return true;
+    if (info.active > 0) return false;
+    const left = pendingOf(info, pm.mode);
+    if (left && !s.ackBox.checked) return false;
+    return pm.mode !== 'delete' || typedProject() === projectNameOf(info.name);
+  }
+
+  function invalid(field, message, back = whenBack()) {
+    field.setAttribute('aria-invalid', 'true');
+    pmNote(message);
+    paintProject();
+    back(field, false);
+  }
+
+  async function submitProject() {
+    const s = projectSheet;
+    if (!now.ctx || !s?.dialog.open || pm.busy || !pm.host || pm.gone) return;
+    const mode = pm.mode;
+    if (mode === 'menu') return;
+    if (mode === 'restore') return restoreProject();
+    const info = pm.info;
+    if (pm.phase !== 'ready' || !info) return;
+    const host = pm.host, id = pm.project.id;
+    const payload = { action: mode, hostId: host.id, projectId: id, expectedName: info.expectedName, revision: info.revision };
+    let name = '';
+    if (mode === 'rename') {
+      name = projectNameOf(s.input.value);
+      if (!name) return invalid(s.input, t('새 이름을 입력하세요.', 'Enter a new name.'));
+      if (name.length > PROJECT_NAME_MAX) return invalid(s.input, t('프로젝트 이름은 ' + PROJECT_NAME_MAX + '자까지 쓸 수 있습니다.', 'Project names can be up to ' + PROJECT_NAME_MAX + ' characters.'));
+      if (name === info.name) return invalid(s.input, t('지금 이름과 같습니다. 다른 이름을 쓰세요.', 'That is the current name. Use another name.'));
+      const h = hostOf(host.id) || host;
+      const same = [...(h.projects || []), ...(h.closedProjects || [])].find(p => p.id !== id && fold(p.name) === fold(name));
+      if (same) return invalid(s.input, t('이 PC에 ‘' + same.name + '’ 프로젝트가 이미 있습니다. 다른 이름을 쓰세요.', 'Project ‘' + same.name + '’ already exists on this PC. Use another name.'));
+      payload.name = name;
+    }
+    if (mode === 'close' || mode === 'delete') {
+      if (info.active > 0) return;
+      const left = pendingOf(info, mode);
+      if (left && !s.ackBox.checked) return invalid(s.ackBox, t('남은 일이 있습니다. 확인란을 체크해야 진행할 수 있습니다.', 'There is outstanding work. Tick the box to go ahead.'));
+      if (mode === 'delete' && typedProject() !== projectNameOf(info.name))
+        return invalid(s.typed, typedProject() ? t('입력한 이름이 ‘' + info.name + '’과(와) 다릅니다.', 'The typed name does not match ‘' + info.name + '’.')
+          : t('확인을 위해 ‘' + info.name + '’을(를) 입력하세요.', 'Type ‘' + info.name + '’ to confirm.'));
+      // force only after the counts were shown and the box was ticked for this very inspect.
+      if (left) payload.force = true;
+    }
+    const mine = now.ctx, project = pm.project, back = whenBack();
+    pm.busy = true;
+    pmNote('');
+    paintProject();
+    let error = null;
+    try {
+      const result = await mine.request('project-manage', payload);
+      if (result?.ok !== true) throw new Error('Invalid project answer');
+    } catch (err) {
+      error = err;
+    }
+    if (now.ctx !== mine) return;
+    const live = settled(project);
+    if (!error) return projectDone(mine, mode, host, id, info, name, live);
+    if (error?.status === 401) {
+      if (s.dialog.open) s.dialog.close();
+      mine.expired();
+      return;
+    }
+    const message = projectProblem(error, mode);
+    if (!live) return mine.tell(message);
+    const code = error?.code;
+    if (code === 'project_deleted' || code === 'project_unavailable') {
+      projectGone(mine, message, code === 'project_deleted');
+      paintProject();
+      return back(stepTarget(), false);
+    }
+    if (code === 'project_name_taken') return invalid(s.input, message, back);
+    if (['project_changed', 'project_active', 'project_pending', 'project_closed'].includes(code)) {
+      if (code === 'project_closed' || code === 'project_changed') loadHosts();
+      const keep = s.input.value;
+      await inspectProject(message);
+      if (pm.mode === 'rename' && keep) s.input.value = keep;
+      return;
+    }
+    pmNote(message);
+    paintProject();
+    back(stepTarget(), false);
+  }
+  // A change was answered: the next one may be made. Whether the sheet it was made in is still open.
+  function settled(project) {
+    if (pm.project !== project) return false;
+    pm.busy = false;
+    return projectSheet.dialog.open;
+  }
+
+  function projectDone(mine, mode, host, id, info, name, live) {
+    const s = projectSheet;
+    const key = projectKey(host.id, id);
+    const shown = info.name;
+    if (mode === 'rename') {
+      placeProject(host.id, id, info.state, name);
+      if (projectNames.has(key)) learnProject(key, name);
+    } else if (mode === 'close') {
+      placeProject(host.id, id, 'closed', info.name);
+      forgetRoomsOf(host.id, id);
+    } else if (mode === 'reopen') placeProject(host.id, id, 'open', info.name);
+    else if (mode === 'delete') {
+      placeProject(host.id, id, 'deleted');
+      forgetRoomsOf(host.id, id);
+      forgetNames(host.id, id);
+    }
+    // A reopened project's list unfolds no more; a closed one shows where it went.
+    if (mode === 'close') unfoldClosed(host.id);
+    projectChanged(mine, host.id, id, mode);
+    loadHosts();
+    const told = {
+      rename: t('프로젝트 이름을 ‘' + name + '’(으)로 바꿨습니다.', 'Renamed the project to ‘' + name + '’.'),
+      close: t('‘' + shown + '’ 프로젝트를 닫았습니다. ‘닫은 프로젝트’에서 다시 열 수 있습니다.', 'Closed ‘' + shown + '’. Reopen it under ‘Closed projects’.'),
+      reopen: t('‘' + shown + '’ 프로젝트를 다시 열었습니다.', 'Reopened ‘' + shown + '’.'),
+      delete: t('‘' + shown + '’ 프로젝트를 마당에서 삭제했습니다. PC의 파일은 그대로입니다.', 'Deleted ‘' + shown + '’ from madang. Files on the PC are unchanged.')
+    }[mode];
+    mine.tell(told);
+    if (live) {
+      s.opener = null;
+      s.dialog.close();
+    }
+    paintChooser();
+    if (live) focusProject(host.id, id, mode);
+  }
+
+  async function restoreProject() {
+    const s = projectSheet;
+    if (!now.ctx || pm.busy || !pm.host) return;
+    const mine = now.ctx, host = pm.host, project = pm.project, back = whenBack();
+    pm.busy = true;
+    pmNote('');
+    paintProject();
+    let result = null, error = null;
+    try {
+      result = await mine.request('project', { hostId: host.id, projectId: project.id, restore: true });
+      if (result?.ok !== true) throw new Error('Invalid project answer');
+    } catch (err) {
+      error = err;
+    }
+    if (now.ctx !== mine) return;
+    const live = settled(project);
+    if (error) {
+      if (error?.status === 401) {
+        if (s.dialog.open) s.dialog.close();
+        mine.expired();
+        return;
+      }
+      const message = projectProblem(error, 'restore');
+      if (!live) return mine.tell(message);
+      pmNote(message);
+      paintProject();
+      if (error?.code === 'project_unavailable') loadHosts();
+      return back(stepTarget(), false);
+    }
+    const key = projectKey(host.id, project.id);
+    learnProject(key, project.name, project.trail || undefined);
+    placeProject(host.id, project.id, 'open', project.name);
+    if (typeof result.job === 'string' && result.job) remember(result.job, host.id, project.id, '');
+    projectChanged(mine, host.id, project.id, 'restore');
+    loadHosts();
+    const opener = s.opener;
+    if (live) {
+      s.opener = null;
+      s.dialog.close();
+    }
+    paintChooser();
+    // The fresh project opens in the room picker, as a folder chosen in ‘Add project’ does.
+    const fresh = hostOf(host.id) || host;
+    const card = fresh.projects?.find(p => p.id === project.id);
+    if (!live || !openRooms(fresh, { ...project, ...(card || {}), folder: project.folder ?? !card, trail: project.trail || '' }, opener,
+      t('‘' + project.name + '’을(를) 새 프로젝트로 다시 추가했습니다. 방을 고르세요.', 'Added ‘' + project.name + '’ again as a new project. Choose a room.')))
+      mine.tell(t('‘' + project.name + '’을(를) 새 프로젝트로 다시 추가했습니다.', 'Added ‘' + project.name + '’ again as a new project.'));
+  }
+
+  return { offerRestore, openProjectSheet, close: closeProjectSheet };
+}

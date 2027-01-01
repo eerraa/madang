@@ -1,0 +1,115 @@
+// Approving a new PC with the code it shows.
+function createPairing({ dom, read, pcs, now, show, showEveryPC }) {
+  const { t, $, setText, whenBack, explain } = dom;
+  const { ID } = read;
+  const { reload } = pcs;
+  const emptyPair = $('empty-pair'), emptyPairOther = $('empty-pair-other');
+
+  const pairDialog = $('pair'), pairForm = $('pair-form'), pairHost = $('pair-host'), pairCode = $('pair-code');
+  const pairMsg = $('pair-msg'), pairSubmit = $('pair-submit'), pairFields = $('pair-fields');
+  const pairCancel = $('pair-cancel'), pairClose = $('pair-close');
+  let pairBusy = false;
+
+  function pairNote(message, tone = 'error') {
+    pairMsg.dataset.tone = tone;
+    setText(pairMsg, message);
+  }
+  function openPair() {
+    if (!now.ctx || !pairDialog || pairDialog.open) return;
+    pairHost.value = pairCode.value = '';
+    pairHost.removeAttribute('aria-invalid');
+    pairCode.removeAttribute('aria-invalid');
+    pairNote('');
+    setText($('pair-origin'), location.origin);
+    pairDialog.showModal();
+    pairHost.focus();
+  }
+  function closePair() {
+    if (pairBusy) return;
+    pairCode.value = '';
+    if (pairDialog.open) pairDialog.close();
+  }
+  function dropPair() {
+    if (!pairDialog?.open) return;
+    pairBusy = false;
+    closePair();
+  }
+  function pairInvalid(field, message) {
+    field.setAttribute('aria-invalid', 'true');
+    pairNote(message);
+    field.focus();
+    return field;
+  }
+  async function submitPair() {
+    if (pairBusy || !now.ctx) return;
+    const hostId = pairHost.value.trim().toLowerCase();
+    const code = pairCode.value.replace(/\D/g, '');
+    if (!ID.test(hostId)) return pairInvalid(pairHost, t('PC 설정에 보이는 PC ID를 그대로 입력하세요.', 'Enter the PC ID exactly as the PC settings show it.'));
+    if (!/^\d{8}$/.test(code)) return pairInvalid(pairCode, t('PC 설정 화면에 표시된 8자리 숫자 코드를 입력하세요.', 'Enter the 8-digit code shown in the PC settings.'));
+    const mine = now.ctx, back = whenBack();
+    let wrong;
+    pairBusy = true;
+    pairFields.disabled = true;
+    pairSubmit.disabled = pairCancel.disabled = pairClose.disabled = true;
+    setText(pairSubmit, t('확인 중…', 'Checking…'));
+    pairNote(t('승인하고 있습니다…', 'Approving…'), 'ok');
+    const payload = { hostId, code };
+    try {
+      const result = await mine.request('pair', payload);
+      if (result?.ok !== true) throw new Error('Missing confirmation');
+      if (now.ctx !== mine) return;
+      pairBusy = false;
+      closePair();
+      showEveryPC();
+      mine.tell(t('‘' + hostId + '’ PC를 연결했습니다. PC에서 설정을 마치면 프로젝트가 나타납니다.', 'Connected PC ‘' + hostId + '’. Its projects appear once setup on the PC is finished.'));
+      reload();
+      show();
+    } catch (err) {
+      if (now.ctx !== mine) return;
+      if (err?.status === 401) {
+        pairBusy = false;
+        closePair();
+        mine.expired();
+        return;
+      }
+      const status = err?.status;
+      if (status === 409) wrong = pairInvalid(pairHost, t('이미 등록된 PC ID입니다. PC 설정에서 다른 ID를 정하세요.', 'This PC ID is taken. Choose another ID in the PC settings.'));
+      else if (status === 400 || status === 403 || status === 404 || status === 410)
+        wrong = pairInvalid(pairCode, t('코드가 틀렸거나 만료됐습니다(15분). PC 설정에서 새 코드를 받으세요.', 'The code is wrong or expired (15 minutes). Get a new one in the PC settings.'));
+      else pairNote(explain(err, t('승인하지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not approve. Wait a moment and try again.')));
+    } finally {
+      payload.code = '';
+      pairBusy = false;
+      pairFields.disabled = false;
+      pairSubmit.disabled = pairCancel.disabled = pairClose.disabled = false;
+      setText(pairSubmit, t('연결 승인', 'Approve connection'));
+      // No field takes the focus while it is off.
+      if (pairDialog.open) back(wrong);
+    }
+  }
+
+  if (pairDialog) {
+    pairForm.addEventListener('submit', event => {
+      event.preventDefault();
+      submitPair();
+    });
+    pairCode.addEventListener('input', () => {
+      const digits = pairCode.value.replace(/\D/g, '').slice(0, 8);
+      if (pairCode.value !== digits) pairCode.value = digits;
+      pairCode.removeAttribute('aria-invalid');
+    });
+    pairHost.addEventListener('input', () => pairHost.removeAttribute('aria-invalid'));
+    pairCancel.addEventListener('click', closePair);
+    pairClose.addEventListener('click', closePair);
+    pairDialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      closePair();
+    });
+    pairDialog.addEventListener('close', () => { pairCode.value = ''; });
+    $('pair-open').addEventListener('click', openPair);
+    emptyPair.addEventListener('click', openPair);
+    emptyPairOther.addEventListener('click', openPair);
+  }
+
+  return { clear: dropPair };
+}

@@ -1,0 +1,230 @@
+// Who is in the open room, how they are called and what they are doing: PC agents, Dots and their workers. Only reads the room.
+function createPeople({ dom, words, record, now, fleet }) {
+  const { t, pcText, localize, ago, short, stamp, shortDate } = dom;
+  const { OWNER, ME, DOT_AGENT, DOT_SWITCH, ROLE_WHERE, labels, when, noteOf, NO_ADDITION, NEEDS } = words;
+  const { find, targetOf, workerTask, requests, teams, dotOf } = record;
+
+  const agentName = id => (id[1] === 'w' ? t('Dot 작업자 ', 'Dot worker ') : t('Dot 제어 ', 'Dot control ')) + id.slice(0, 8) + '…' + id.slice(-4);
+  // A Dot worker of this room reads as its alias (participants.dotWorkers, or the request it was started for), else as ‘Dot worker dw…’.
+  const workerAlias = id => {
+    const list = now.room?.participants?.dotWorkers;
+    const w = (Array.isArray(list) ? list.find(x => x && x.id === id) : null) || requests().find(r => r.worker === id);
+    if (w) return typeof w.alias === 'string' ? w.alias.trim().slice(0, 40) : '';
+    // A lead and those that did its parts keep their names on its card after they have gone.
+    for (const team of teams()) for (const x of [{ worker: team.lead, alias: team.alias }, ...team.parts]) if (x.worker === id && x.alias) return x.alias;
+    const known = now.room?.names?.[id]?.alias;
+    return typeof known === 'string' ? known.trim().slice(0, 40) : '';
+  };
+  // Whose result a worker was called to check: { worker, alias } of the one that did the task, or null. Read once for each answer.
+  const readChecks = c => c && typeof c.worker === 'string' && DOT_AGENT.test(c.worker) ? { worker: c.worker, alias: short(c.alias, 40) } : null;
+  let checksOfRoom = null, checksRead = new Map();
+  function checksOf(id) {
+    const messages = now.room?.messages;
+    if (messages !== checksOfRoom) {
+      checksOfRoom = messages;
+      checksRead = new Map();
+      const note = (id, c) => { if (readChecks(c) && !checksRead.has(id)) checksRead.set(id, readChecks(c)); };
+      for (const w of Array.isArray(now.room?.participants?.dotWorkers) ? now.room.participants.dotWorkers : []) note(w?.id, w?.checks);
+      for (const [id, x] of Object.entries(now.room?.names || {})) note(id, x?.checks);
+    }
+    return checksRead.get(id) || null;
+  }
+  // The worker that did the task and keeps its conversation, also for the one that checks its result.
+  const firstOf = id => checksOf(id)?.worker || id;
+  const dotOfWorker = id => workerOf(id)?.dot || short(now.room?.names?.[id]?.dot, 64) || short(requests().find(r => r.worker === id)?.dot, 64);
+  // Two Dots give their workers the same names: where another Dot has one of that name here, the Dot is named with it.
+  const twinDot = (id, alias) => {
+    const list = Array.isArray(now.room?.participants?.dotWorkers) ? now.room.participants.dotWorkers : [], w = list.find(x => x?.id === id) || now.room?.names?.[id];
+    return w && [...list, ...Object.values(now.room.names || {})].some(x => x && x.alias === alias && x.dot !== w.dot) ? w.dot + ' ' : '';
+  };
+  const checkerName = name => t(name + '의 확인 작업자', name + '’s checker');
+  const nameOf = id => {
+    if (!DOT_AGENT.test(id)) return fleet.name(id) || id;
+    const first = checksOf(id);
+    return first ? checkerName(first.alias || nameOf(first.worker)) : (id[1] === 'w' && workerAlias(id)) || agentName(id);
+  };
+  const who = id => id === OWNER ? ME : (DOT_AGENT.test(id) ? twinDot(firstOf(id), nameOf(firstOf(id))) : '') + nameOf(id);
+
+  // ---------- what kind of participant: PC agents, Dots and workers ----------
+
+  // Room targets carry kind ('pc' | 'dot'). The server's disabled flag decides what can be chosen.
+  // A Dot worker: never a compose recipient (see renderRoom). A lead sends it work
+  // with madang dot send; the owner answers its open QUESTION or BLOCKED with Answer.
+  const isDotWorkerTarget = x => !!x && typeof x === 'object' && (x.targetKind === 'worker' || (typeof x.id === 'string' && DOT_AGENT.test(x.id)));
+  function infoOf(target) {
+    const host = typeof target?.host === 'string' ? target.host : '';
+    if (['pc', 'dot'].includes(target?.kind)) return { kind: target.kind };
+    return { kind: fleet.isPC(target) || host === 'codex' || host === 'claude' ? 'pc' : host === 'Dot' ? 'dot' : 'other' };
+  }
+  // A Dot's ‘Use this Dot’ switch, set on the owner's PC (This PC settings → Dot) and only reported here:
+  // the console never changes it. 'workers' lets its workers take work;
+  // 'off' is subscribed only, and the server marks it disabled. Anything else shows no chip.
+  const DOT_ROLES = new Set(['workers', 'off']);
+  const dotRole = target => target?.kind === 'dot' && DOT_ROLES.has(target.role) ? target.role : '';
+  const isOff = target => infoOf(target).kind === 'dot' && dotRole(target) !== 'workers';
+  function roleFact(target) {
+    const fact = {
+      workers: [t(DOT_SWITCH + ' 켜짐', 'Dot turned on'), '',
+        t('이 Dot의 작업자에게 일을 맡길 수 있습니다. ', 'Its workers can take work. ')],
+      off: [t(DOT_SWITCH + ' 꺼짐 · 구독만', 'Dot turned off · subscribed only'), 'off',
+        t('구독은 되어 있지만 작업자 일을 받지 않습니다. ', 'Subscribed, but takes no worker work. ')]
+    }[dotRole(target)];
+    return fact ? { key: 'role', tone: fact[1], text: fact[0], title: fact[2] + ROLE_WHERE } : null;
+  }
+  // Withdrawing a PC task also stops it at a safe boundary, so call it what it does.
+  const stops = message => message?.kind === 'INSTRUCTION' && fleet.isPC(targetOf(message.to));
+  const actionLabel = (message, action) => action === 'open' ? t('이 작업 보기', 'Show this task') : action === 'withdraw' && stops(message) ? t('작업 중지', 'Stop work') : labels.get(action);
+  // A lead asks for parts of its task with one JSON line. It is shown as the list it stands for; '' for any other text.
+  function partsText(body) {
+    if (typeof body !== 'string' || !body.includes('"parts"')) return '';
+    let parts;
+    try { parts = JSON.parse(body.slice(body.indexOf('{'), body.lastIndexOf('}') + 1)).parts; } catch { return ''; }
+    if (!Array.isArray(parts) || !parts.length || parts.some(x => !x || [x.to, x.purpose, x.task].some(v => typeof v !== 'string'))) return '';
+    return parts.map((x, i) => [(i + 1) + '. ' + [who(x.to), NEEDS.get(x.needs), x.purpose + (typeof x.material === 'string' && x.material ? ' (' + x.material + ')' : '')].filter(Boolean).join(' · '),
+      x.task].join('\n')).join('\n\n');
+  }
+  const textOf = body => partsText(body) || pcText(body);
+  // Full history (history.js) shows the same.
+  window.madangParts = textOf;
+
+  // Rows of the recipient picker. ids: what checking the row selects.
+  const statusText = target => target.disabled ? target.unreadable === true ? t('PC가 이 방의 기록을 쓸 수 없음', 'The PC cannot use its record of this room')
+    : target.notReady === true ? t('PC에서 쓸 수 없음', 'Not ready on the PC') : t('선택 불가', 'Unavailable') : target.online ? t('온라인', 'Online') : t('오프라인', 'Offline');
+  const count = v => Number.isSafeInteger(v) && v >= 0 ? Math.min(v, 999) : 0;
+  // Who has the places of a full Dot, by its last list of agents; null without a list that is fresh enough.
+  const othersOf = o => !stamp(o.at) ? null : { ended: count(o.ended), outside: count(o.outside), elsewhere: count(o.elsewhere),
+    of: (Array.isArray(o.of) ? o.of : []).filter(x => x && DOT_AGENT.test(x.worker) && count(x.running)).map(x => ({ worker: x.worker, alias: short(x.alias, 40), running: count(x.running) })) };
+  const DOT_WORK_REASONS = new Set(['role_off', 'not_single', 'not_subscribed']);
+  function dotWorkOf(target) {
+    const d = target?.kind === 'dot' && target.dotWork && typeof target.dotWork === 'object' ? target.dotWork : null;
+    if (!d) return null;
+    return { available: d.available === true, reason: DOT_WORK_REASONS.has(d.reason) ? d.reason : null, open: count(d.open), busy: count(d.busy), others: d.others && typeof d.others === 'object' ? { known: othersOf(d.others) } : null, note: noteOf(d.note) };
+  }
+  const pickable = w => w.canSend && w.state === 'idle' && !w.attention;
+  // An idle worker ends after a week without a task (src/dot/end.ts). Said on its last day, else ''.
+  function endsSoon(at) {
+    const left = stamp(at) - Date.now();
+    return !stamp(at) || left > 86400000 ? '' : left < 60000 ? t('곧 끝남', 'ends soon') : t(ago(stamp(at)) + ' 끝남', 'ends ' + ago(stamp(at)));
+  }
+  const workerOf = id => readWorkers(now.room).find(w => w.id === id) || null;
+  // From when on a busy worker's silence on its task is shown. A copy of DOT_WORKER_QUIET_MINUTES (src/dot/workers.mts).
+  const QUIET_MINUTES = 30;
+  // Since when a busy worker has been silent for that long, in words, or ''. The server says when it was heard from only when it knows.
+  function quietSince(w) {
+    const heard = w?.heard && Math.max(w.heard, w.activity?.at || 0);
+    if (!heard || w.stopped || w.state !== 'busy' || w.attention || w.team?.note || Date.now() - heard < QUIET_MINUTES * 60000) return '';
+    return when(heard);
+  }
+  // What a busy worker did last on the PC, or ''. It comes from the log of its tools there (src/dot/activity.mts), not from the worker.
+  const DID = new Map(localize([['read', '파일 읽기', 'reading files'], ['find', '파일 찾기', 'searching files'], ['view', '그림 보기', 'looking at an image'],
+    ['edit', '파일 고치기', 'editing files'], ['run', '명령 실행', 'running a command'], ['wait', '명령 결과 기다리기', 'waiting for a command'], ['script', '스크립트 실행', 'running a script'],
+    ['tool', '외부 도구 쓰기', 'using a tool'], ['skill', '스킬 읽기', 'reading a skill']]));
+  function activityText(w) {
+    const a = w?.state === 'busy' ? w.activity : null;
+    // A line may end after a dot, but does not begin with one.
+    return a ? [ago(a.at), DID.get(a.what) + (a.name ? ' (' + a.name + ')' : ''), t('호출\u00a0' + a.calls + '번', a.calls === 1 ? '1\u00a0call' : a.calls + '\u00a0calls')].join('\u00a0· ') : '';
+  }
+  function quietChip(w) {
+    const since = quietSince(w);
+    return since && { key: 'quiet', tone: 'wait', text: t(since + ' 이후 소식 없음', 'No word since ' + since),
+      title: t('이 작업에 대해 그 뒤로 온 메일이 없습니다. 아직 일하고 있을 수도 있습니다.', 'No mail about this task has come since. It may still be at work.') };
+  }
+  // Idle and without a part in a lead's task.
+  const endable = w => w.state === 'idle' && !w.checkedBy && !w.attention && !w.activeOp && !w.team && w.canRetire && !!w.opId;
+  // How far something added is. A worker that has ended without it does not get it any more.
+  function additionText(m) {
+    if (m.addition === 'received') return t('작업자가 받음', 'The worker has it');
+    const w = workerOf(m.to);
+    return w && w.state !== 'idle' && workerTask(w) === m.replyTo ? t('작업자가 아직 받지 않음', 'The worker does not have it yet') : t('작업자가 받기 전에 끝남', 'Ended before the worker got it');
+  }
+  // The agents an `ultra` worker has started itself, as the Dot listed them last: { at, agents: [{ name, status }] }, those at work first, or null.
+  function readHelpers(h) {
+    const agents = (Array.isArray(h?.agents) ? h.agents : []).slice(0, 64).filter(x => x && short(x.name, 60)).map(x => ({ name: short(x.name, 60), status: HELPER_STATES.has(x.status) ? x.status : 'unknown' }));
+    return stamp(h?.at) && agents.length ? { at: stamp(h.at), agents: agents.sort((a, b) => (b.status === 'running') - (a.status === 'running')) } : null;
+  }
+  const HELPER_STATES = new Map(localize([['running', '일하는 중', 'at work'], ['completed', '끝남', 'done'], ['unknown', '알 수 없음', 'unknown']]));
+  const helpersAtWork = h => h ? h.agents.filter(x => x.status === 'running').length : 0;
+  // [the line, one more for each of them], for foldedLines().
+  function helperLines(h) {
+    if (!h) return ['', []];
+    const n = h.agents.length, running = helpersAtWork(h), seen = shortDate(h.at);
+    const state = running ? t(running + '명 일하는 중', running + ' at work') : h.agents.every(x => x.status === 'completed') ? t('모두 끝남', n === 1 ? 'done' : 'all done') : '';
+    return [t('서브에이전트 ' + n + '명', n === 1 ? '1 subagent' : n + ' subagents') + (state && ' · ' + state) + t(' (' + seen + ' 확인)', ' (as of ' + seen + ')'),
+      h.agents.map(x => x.name + ' · ' + HELPER_STATES.get(x.status))];
+  }
+  const noteAt = dot => dotWorkOf((now.room.targets || []).find(x => x.id === dot))?.note;
+  // Workers of two Dots can have the same name: one of another Dot than the lead's is named with its Dot.
+  const memberName = (team, id) => {
+    const p = team.parts.find(p => p.worker === id), dot = p && dotOf(team, p);
+    return (dot && dot !== team.helpers[0] ? who(dot) + ' ' : '') + (id === OWNER ? ME : nameOf(id));
+  };
+  // The lead goes on once none of the parts it asked for last is open any more, whatever came of them (closed, src/dot/team.ts).
+  const waitingText = team => {
+    const n = team.parts.filter(p => p.ask === team.parts.at(-1)?.ask && (p.state === 'waiting' || p.state === 'working')).length;
+    return !n ? t('기다리는 일 없음 · 리드가 이어 갈 차례', 'Nothing left to wait for · the lead goes on next')
+      : t('맡긴 일 ' + n + '가지를 기다리는 중', n === 1 ? 'Waiting for 1 part' : 'Waiting for ' + n + ' parts');
+  };
+  // What a worker is to a lead at work: leads, or does a part. note: what to say of it instead of what its open question would say.
+  // The lead settles what its parts ask, and Madang what the lead asks for.
+  function teamRole(r, w) {
+    for (const team of teams(r)) {
+      if (team.lead === w.id) return team.active ? { team, leads: true, note: team.waiting ? waitingText(team) : '' } : null;
+      const part = team.active && team.parts.findLast(p => p.worker === w.id);
+      if (part && (w.state === 'idle' || ['question', 'blocked'].includes(part.state)))
+        return { team, leads: false, note: w.state === 'idle' ? t('맡은 일을 마침 · 리드를 기다림', 'Done with its part · waits for the lead') : t('리드에게 물어봄', 'Asked the lead') };
+    }
+    return null;
+  }
+  const budget = v => Number.isSafeInteger(v) && v >= 0 && v <= 100000 ? v : null;
+  const readActivity = a => a && stamp(a.at) && DID.has(a.what) ? { at: stamp(a.at), calls: budget(a.calls) || 1, what: a.what, name: short(a.name, 80) } : null;
+  // Read once for each answer: only the next one changes who works here.
+  let workersOf = null, workersRead = [];
+  function readWorkers(r) {
+    if (r && r === workersOf) return workersRead;
+    const list = r?.participants?.dotWorkers;
+    workersOf = r;
+    workersRead = (Array.isArray(list) ? list : []).slice(0, 128).filter(w => w && typeof w.id === 'string' && w.id).map(w => ({
+      id: short(w.id, 64), alias: short(w.alias, 40), dot: short(w.dot, 64), path: short(w.path, 120),
+      helpers: readHelpers(w.helpers), effort: short(w.effort?.requested, 20), model: short(w.model?.requested, 60),
+      seat: stamp(w.waitsForSeat?.nextTryAt), dotWait: stamp(w.waitsForDot?.until), state: short(w.state, 20).toLowerCase(), attention: short(w.attention, 20).toLowerCase(), attentionId: short(w.attentionMessageId, 64),
+      endsAt: stamp(w.endsAt), last: stamp(w.lastContactAt), heard: stamp(w.taskHeardAt), stopped: !!stamp(w.stoppedAt), neverStarted: w.neverStarted === true, stopReason: short(w.stopReason, 300), activity: readActivity(r.activity?.[w.id]),
+      // Who sends it work, the operation in flight, whether the console may send now or add, and in words why it may not, the question to answer.
+      controlledBy: w.controlledBy === 'lead' ? 'lead' : 'owner',
+      // checkedBy: the worker that looks at its result now. Until that is over it takes no other task.
+      checkedBy: typeof w.checkedBy?.worker === 'string' ? { worker: short(w.checkedBy.worker, 64), task: short(w.checkedBy.task, 64) } : null, checks: readChecks(w.checks),
+      activeOp: w.activeOp && ['spawn', 'dispatch', 'answer'].includes(w.activeOp.kind) && ['queued', 'claimed', 'sent', 'uncertain'].includes(w.activeOp.outcome)
+        ? { kind: w.activeOp.kind, outcome: w.activeOp.outcome } : null,
+      opId: short(w.opId, 64), canCheck: w.canCheck === true, canRetire: w.canRetire === true, accessReused: w.accessReused === true,
+      canSend: w.canSend === true, canAdd: w.canAdd === true, noAddition: NO_ADDITION.get(w.noAddition) || '', answerId: short(w.answerId, 64),
+      taskId: short(w.activeOp?.taskId, 64) || short(w.taskId, 64)
+    })).map(w => {
+      const role = teamRole(r, w);
+      return !role ? w : { ...w, team: role, ...(role.leads && { ends: role.team.ends }), ...(role.note && { attention: w.attention === 'uncertain' ? w.attention : '', canSend: false, answerId: '' }) };
+    });
+    return workersRead;
+  }
+  function readParticipants(r) {
+    const p = r?.participants && typeof r.participants === 'object' ? r.participants : {};
+    const agents = (Array.isArray(p.agents) ? p.agents : []).slice(0, 64).filter(a => a && typeof a.id === 'string' && a.id).map(a => ({
+      id: short(a.id, 64), label: short(a.label, 60) || short(a.id, 64), last: stamp(a.lastUsedAt)
+    }));
+    // Labels that actually took part in this room: the server's engagedIds plus every non-owner sender or recipient
+    // of a non-control message here. A dispatch bell and the ACK/DONE replies to it are control traffic, not taking
+    // part. Only these PC agents and Dots are listed; a slot nobody used never is.
+    const engaged = new Set((Array.isArray(p.engagedIds) ? p.engagedIds : []).slice(0, 256).filter(x => typeof x === 'string' && x));
+    const msgs = Array.isArray(r?.messages) ? r.messages : [];
+    const controlIds = new Set(msgs.filter(m => m && m.dotControl && typeof m.id === 'string').map(m => m.id));
+    for (const m of msgs) {
+      if (!m || m.dotControl || (typeof m.replyTo === 'string' && controlIds.has(m.replyTo))) continue;
+      for (const x of [m.from, m.to]) if (typeof x === 'string' && x && x !== OWNER && x !== 'pc' && x !== 'all' && x !== 'room') engaged.add(x);
+    }
+    return { workers: readWorkers(r), agents, engaged };
+  }
+
+  return {
+    agentName, nameOf, who, checkerName, readChecks, firstOf, dotOfWorker, isDotWorkerTarget, infoOf, dotRole, isOff, roleFact, stops, actionLabel, partsText, textOf,
+    statusText, dotWorkOf, pickable, endsSoon, workerOf, quietSince, activityText, quietChip, endable, additionText,
+    noteAt, memberName, readHelpers, helpersAtWork, helperLines,
+    waitingText, readWorkers, readParticipants
+  };
+}

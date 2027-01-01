@@ -1,0 +1,87 @@
+// Every open room at the top of the chooser: what waits, what is at work, and when something last happened.
+function createOpenrooms({ dom, pcs, roomlist, now, connectRoom, paintChooser, selectRoom }) {
+  const { EN, t, LOCALE, $, collator, create, setText, setAttr, button, sync, matches, roomTitle, theRoom } = dom;
+  const { hostOf } = pcs;
+  const { openList, canManage, label, placeName } = roomlist;
+
+  const roomsBox = $('open-rooms'), roomsList = $('open-rooms-list'), roomsCount = $('open-rooms-count'), roomsMore = $('open-rooms-more');
+  const roomsRest = $('open-rooms-rest'), roomsFind = $('open-rooms-find');
+  const ROOMS_FIRST = 6;
+  let allShown = false;
+  roomsMore?.addEventListener('click', () => {
+    allShown = !allShown;
+    paintChooser();
+  });
+  roomsFind?.addEventListener('click', () => window.madangHistory.find($('project-filter').value.trim()));
+  const ago = new Intl.RelativeTimeFormat(LOCALE, { numeric: 'auto' });
+  function sinceText(ms) {
+    const min = Math.max(0, Math.round((Date.now() - ms) / 60000));
+    return min < 1 ? t('방금', 'just now') : min < 60 ? ago.format(-min, 'minute') : min < 1440 ? ago.format(-Math.round(min / 60), 'hour') : ago.format(-Math.round(min / 1440), 'day');
+  }
+  function openRoomItem(job, r) {
+    const wait = now.ctx?.waiting?.(job) || { total: 0, text: '' };
+    const place = r.hostId ? placeName(r) : t('프로젝트에 연결 안 됨', 'Not connected to a project');
+    return { key: job, job, ...r, place, pc: hostOf(r.hostId)?.title || '', wait, name: r.hostId ? roomTitle(r.roomName) : job, label: label(job), current: now.room?.job === job };
+  }
+  function makeOpenRoom() {
+    const li = create('li', 'open-room');
+    const b = button('open-room-go');
+    const head = create('span', 'open-room-head');
+    const name = create('span', 'open-room-name'), cli = create('span', 'open-room-cli', 'CLI');
+    cli.title = t('명령줄(CLI)의 리드가 만든 방입니다.', 'Made by a lead on the command line.');
+    const wait = create('span', 'open-room-wait'), meta = create('span', 'open-room-meta'), place = create('span', 'open-room-place'), rest = create('span');
+    head.append(name, cli, wait);
+    meta.append(place, rest);
+    b.append(head, meta);
+    b.addEventListener('click', () => {
+      const problem = li.item && selectRoom(li.item.job);
+      if (problem) now.ctx?.tell(problem);
+    });
+    const link = button('small open-room-link', '', () => li.item && connectRoom(li.item.job, link));
+    link.setAttribute('aria-haspopup', 'dialog');
+    li.append(b, link);
+    li.parts = { b, name, cli, wait, place, rest, link };
+    return li;
+  }
+  function updateOpenRoom(li, item) {
+    li.item = item;
+    const { b, name, cli, wait, place, rest, link } = li.parts;
+    setText(name, item.name);
+    cli.hidden = !item.cli;
+    setText(wait, item.wait.text);
+    wait.hidden = !item.wait.total;
+    const bits = [item.pc, item.lastAt && sinceText(item.lastAt), item.current && t('지금 보는 방', 'Current room'), item.leadQuestions && t('리드가 답할 질문 ', 'For the lead to answer: ') + item.leadQuestions,
+      item.busy && t('작업 중 ', 'At work: ') + item.busy, item.led && t('CLI 리드 지휘 중', 'Led from the CLI')].filter(Boolean).map(bit => ' · ' + bit).join('');
+    setText(place, item.place);
+    setText(rest, bits);
+    setAttr(b, 'aria-current', item.current ? 'true' : null);
+    setAttr(b, 'aria-label', t(item.name + ' 열기', 'Open ' + item.name) + (item.cli ? ' · CLI' : '') + (item.wait.total ? ' · ' + item.wait.text : '') + ' · ' + item.place + bits);
+    if (b.disabled !== !!now.opening) b.disabled = !!now.opening;
+    link.hidden = !item.cli || !canManage() || now.state !== 'ready' || !now.hosts.length;
+    setText(link, item.hostId ? t('연결 바꾸기…', 'Change project…') : t('프로젝트에 연결…', 'Connect to a project…'));
+    setAttr(link, 'aria-label', t(theRoom(item.label) + '의 프로젝트 연결', 'Project of ' + theRoom(item.label)));
+  }
+  // How many are shown for the search text and the chosen PC.
+  function foldOpenRooms() { allShown = false; }
+  function paintOpenRooms(q) {
+    if (!roomsBox) return 0;
+    const items = [...openList].filter(([, r]) => !now.hostPick || r.hostId === now.hostPick).map(([job, r]) => openRoomItem(job, r))
+      .filter(item => !q || matches(q, item.name, item.job, item.place, item.pc))
+      .sort((a, b) => !!b.wait.total - !!a.wait.total || b.lastAt - a.lastAt || collator.compare(a.label, b.label));
+    const waiting = items.filter(item => item.wait.total).length, first = Math.max(ROOMS_FIRST, waiting);
+    const folded = !q && !allShown && items.length > first + 1;
+    sync(roomsList, folded ? items.slice(0, first) : items, makeOpenRoom, updateOpenRoom);
+    // Of all of them the server names those with something waiting and the latest.
+    const { cut } = roomlist, every = cut && !q && !now.hostPick;
+    setText(roomsCount, EN ? items.length + (every ? '+' : '') + (items.length === 1 ? ' room' : ' rooms') : items.length + '개' + (every ? ' 이상' : ''));
+    roomsMore.hidden = !!q || items.length <= first + 1;
+    setAttr(roomsMore, 'aria-expanded', String(!folded));
+    setText(roomsMore, folded ? t('나머지 ' + (items.length - first) + '개 보기', 'Show ' + (items.length - first) + ' more') : t('접기', 'Show fewer'));
+    roomsRest.hidden = !cut || folded;
+    roomsFind.hidden = !now.ctx?.historyOpen();
+    roomsBox.hidden = !items.length && !cut;
+    return items.length;
+  }
+
+  return { clear: foldOpenRooms, paint: paintOpenRooms };
+}

@@ -1,0 +1,442 @@
+// The tasks of the open room: one card for each instruction with its state, its result and the next step.
+function createTasks({
+  dom, words, notice, access, record, people, now, fleet, controls, labelRooms, paintInbox, openRoom, openTask, jumpTo, showOnly, putBack,
+  historyOpen, openHistory, makeScope, paintScope, act, addTo, nextFor, goOn
+}) {
+  const { $, t, localize, codeText, create, setText, preview, sync, redraw, button, clock, projectRoomName, theRoom, keptSet } = dom;
+  const {
+    DOT_AGENT, FULL_HISTORY, stateText, when, DOT_SHORT, WORDS, silentText, unreadableText, stoppedText, REQUESTS, NEEDS, requestText, noAnswer,
+    PART_STATES
+  } = words;
+  const { tell } = notice;
+  const { directsDots } = access;
+  const {
+    find, can, chainOf, rootOf, namesOf, workerTask, saidIn, standing, checkOf, taskMessages, requestOf, isStopped, missed, unstarted, teams, partOf,
+    dotOf, targetOf
+  } = record;
+  const { nameOf, who, firstOf, dotWorkOf, textOf, workerOf, quietSince, activityText, quietChip, additionText, noteAt, waitingText, stops } = people;
+  const taskPanel = $('tasks-panel'), taskList = $('tasks'), taskSummary = $('tasks-summary'), taskMore = $('tasks-more');
+
+  // Requests put away, in this tab or in another one of this browser.
+  const putAway = keptSet('madang.console.requests', 200, paintAway);
+  function paintAway() {
+    paintTasks();
+    labelRooms();
+    paintInbox();
+    controls();
+  }
+  const isPutAway = id => putAway.has(id);
+  function putRequestAway(id) { putAway.add(id); }
+  let showFinished = false;
+  const CLOSED = new Set(['accepted', 'withdrawn', 'superseded', 'cancelled', 'expired', 'failed', 'rejected', 'dropped']);
+
+  // Brings the panel into view, with the focus on what waits for the owner.
+  function showTasks() {
+    if (!taskPanel || taskPanel.hidden) return;
+    taskPanel.tabIndex = -1;
+    const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    taskPanel.scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
+    (taskList.querySelector('li.task[data-tone="attention"] button') || taskPanel).focus({ preventScroll: true });
+  }
+  function lockTasks(off) {
+    // Going to a message always works; answering, accepting and writing follow-ups need a usable draft.
+    for (const b of taskList?.querySelectorAll('button[data-write]') || []) b.disabled = off;
+  }
+  function clearFinished() {
+    clearTasks();
+    showFinished = false;
+  }
+  function clearTasks() {
+    if (!taskList) return;
+    taskPanel.hidden = true;
+    taskList.replaceChildren();
+    setText(taskSummary, '');
+    taskMore.hidden = true;
+  }
+  // Why, in plain words. ChatGPT itself limits how many workers of a Dot are at work at once: six in every refusal seen. Idle ones do not count.
+  const FULL = /thread limit|too many (?:agents|threads)/i;
+  const fullText = () => t('ChatGPT가 이 Dot의 작업자를 더 받지 않았습니다. 한 Dot에서는 서브에이전트까지 보통 6명이 동시에 일합니다. 마당이 자리가 나기를 기다렸지만 나지 않았습니다. 하던 일이 끝난 뒤 다시 맡기세요.',
+    'ChatGPT took no more workers for this Dot. Usually six can be at work at once, subagents included. Madang waited, but no place became free in time. Assign it again when other work is done.');
+  // Who has the places while Madang knows of fewer than six workers at work (dotWork.others).
+  function othersText(others) {
+    if (!others) return '';
+    const o = others.known, line = (n, ko, en, many) => n ? t(' ' + ko(n), ' ' + (n === 1 ? en : many(n))) : '';
+    if (!o) return t(' 마당이 모르는 에이전트가 자리를 쓰고 있을 수 있습니다.', ' An agent that Madang does not know of may have a place.');
+    return o.of.map(x => [workerOf(x.worker) ? nameOf(x.worker) : x.alias || nameOf(x.worker), x.running]).map(([name, n]) => line(n, n => name + '의 서브에이전트 ' + n + '명이 자리를 쓰고 있습니다.', 'A subagent of ' + name + ' has a place.', n => n + ' subagents of ' + name + ' have a place.')).join('') +
+      line(o.elsewhere, n => '다른 방의 서브에이전트 ' + n + '명이 자리를 쓰고 있습니다.', 'A subagent in another room has a place.', n => n + ' subagents in other rooms have a place.') +
+      line(o.ended, n => '끝낸 작업자 ' + n + '명이 아직 일하고 있습니다.', 'A worker that was ended is still at work.', n => n + ' workers that were ended are still at work.') +
+      line(o.outside, n => '마당 밖 에이전트 ' + n + '명이 자리를 쓰고 있습니다.', 'An agent outside Madang has a place.', n => n + ' agents outside Madang have a place.');
+  }
+  // A part on the PC is no worker: the server says how far it is, and why one did not start.
+  const PC_STAGES = new Map(localize([['awaiting', '승인을 기다림', 'Waiting for your approval'], ['queued', '시작 전', 'Not started yet'], ['claimed', '시작 전', 'Not started yet']]));
+  const PART_REASONS = new Map(localize([
+    ['dot_silent', 'Dot이 답하지 않아 기다립니다. 답이 오면 자동으로 시작합니다.', 'The Dot does not answer. It starts by itself once the Dot does.'],
+    ['dot_no_answer', 'Dot이 답하지 않아 시작하지 못했습니다. ChatGPT의 하루 한도에 닿았을 수 있습니다.', 'The Dot did not answer, so it did not start. It may have reached ChatGPT’s daily limit.'],
+    ['dot_unreachable', 'ChatGPT가 이 Dot의 신호를 받지 않아 시작하지 못했습니다.', 'ChatGPT did not accept the signal for this Dot, so it did not start.'],
+    ['no_seat', 'ChatGPT에 이 Dot의 빈자리가 없습니다. 다른 작업자가 끝나면 마당이 다시 부탁합니다.', 'ChatGPT has no free seat for this Dot. Madang asks again when another worker is done.'],
+    ['delivery_unconfirmed', 'Dot이 이 일을 전했는지 확인하지 못했습니다. 작업자가 실제로 일했는지 보고 나서 다시 맡기거나 끝내세요.', 'The Dot could not confirm that it passed this on. See whether the worker did anything, then assign it again or end it.'],
+    ['delivery_conflict', 'Dot은 전하지 못했다고 했지만 작업자의 보고가 왔습니다. 리드가 확인합니다.', 'The Dot said it was not passed on, but the worker reported. The lead checks what was done.'],
+    ['stopped', '완료 보고 없이 멈췄습니다. 리드가 어디까지 했는지 확인합니다.', 'It stopped without a final report. The lead checks how far it got.'],
+    ['started_without_result', 'PC에서 시작했지만 마지막 보고가 없습니다. 어디까지 했는지 확인한 뒤 다시 맡기세요.', 'It started on the PC but sent no final report. Check how far it got before assigning it again.'],
+    ['request_expired', '허용 시간 안에 시작하지 못했습니다.', 'It did not start in time.'], ['request_stopped', '시작하기 전에 거뒀습니다.', 'It was taken back before it started.'],
+    ['approval_denied', '시작을 허락하지 않았습니다.', 'Its start was not allowed.'], ['pc_offline', 'PC가 연결되어 있지 않습니다.', 'The PC is not connected.'],
+    ['pc_agent_unavailable', 'PC에서 이 에이전트를 지금 쓸 수 없습니다.', 'This agent is not available on the PC now.'],
+    ['pc_agent_not_found', '이 방에 이 에이전트가 없습니다.', 'This agent is not in this room.']
+  ]));
+  // Nobody but the owner can end a part that may have stopped half-way.
+  const lostPart = p => p.state === 'working' && (p.stage === 'uncertain' || workerOf(p.worker)?.attention === 'uncertain');
+  // One row per owner instruction in the loaded messages. Nothing here is inferred beyond the room
+  // record: a result is the recipient's own reply, acceptance is the owner's, and no check is ever implied.
+  // While its result is checked, and after that, a task stays one row: what is known of it comes from the worker that had it last. A check
+  // that never started has no row of its own.
+  function taskItems() {
+    const results = new Map(), asks = new Map(), takenOver = new Set(now.room.messages.map(m => m.takesOver));
+    for (const m of now.room.messages) {
+      if (m.disposition || m.from === 'pc' || m.dotControl) continue;
+      const root = rootOf(m);
+      if (!root || root.disposition || root.to !== m.from) continue;
+      if (m.kind === 'DONE' || m.kind === 'REPORT') {
+        // The latest DONE wins over any REPORT; otherwise the latest message.
+        if (m.kind === 'DONE' || results.get(root.id)?.kind !== 'DONE') results.set(root.id, m);
+      // A Dot worker's open BLOCKED is answered like a question; the server offers Answer only where it routes.
+      } else if ((m.kind === 'QUESTION' || m.kind === 'BLOCKED') && can(m, 'answer')) asks.set(root.id, m);
+    }
+    // The PC gives an agent nothing new while it is not known whether an earlier instruction ran.
+    const holds = new Map();
+    for (const m of now.room.messages) {
+      if (m.kind === 'INSTRUCTION' && !m.disposition && String(m.state || '').toLowerCase() === 'uncertain' && can(m, 'withdraw') && stops(m)) holds.set(m.to, m.id);
+    }
+    const items = [];
+    // What was added to a task while it was at work, for each worker that had it.
+    const additions = now.room.messages.filter(x => x.addition), added = m => m ? [...added(find(m.takesOver)), ...additions.filter(x => x.replyTo === m.id)] : [];
+    now.room.messages.forEach((m, index) => {
+      // A dispatch bell for a Dot worker is control, never a task of its own. A part of a lead's task is a line on that card.
+      if (m.kind !== 'INSTRUCTION' || m.from !== 'pc' || m.dotControl || partOf(m.id)) return;
+      const { id } = chainOf(m), request = requestOf(id), from = find(m.takesOver), team = teams().find(x => x.task === id) || null;
+      if (m.disposition && !isStopped(request) || find(m.takenOverBy?.task) || from && from.takenOverBy?.task !== m.id) return;
+      const state = String(m.state || '').toLowerCase();
+      const result = results.get(m.id) || null;
+      const ask = asks.get(m.id) || null;
+      const accepted = state === 'accepted' || String(result?.state || '').toLowerCase() === 'accepted';
+      const acceptable = !!result && can(result, 'accept');
+      // A Dot worker task carries the worker's projected task state; without one it is closed only once a DONE arrived.
+      const untracked = !state && !(DOT_AGENT.test(String(m.to || '')) && result?.kind !== 'DONE');
+      let tone = 'running';
+      if (accepted || CLOSED.has(state) || untracked || (state === 'done' && !acceptable)) tone = 'closed';
+      if (!accepted && (ask || acceptable || ['uncertain', 'blocked', 'question'].includes(state))) tone = 'attention';
+      const lost = team?.active && team.parts.find(lostPart), asksFirst = !!team?.active && team.parts.some(p => p.stage === 'awaiting');
+      const halted = tone === 'running' && !!workerOf(m.to)?.stopped, barred = tone === 'running' && !!targetOf(m.to)?.unreadable;
+      if (lost || asksFirst || halted || barred) tone = 'attention';
+      if (request?.state === 'describing') tone = 'running';
+      else if (isStopped(request) || missed({ m, state, result, accepted }) || unstarted({ m, state, result, request })) tone = putAway.has(m.id) ? 'closed' : 'attention';
+      items.push({ key: id, id, index, m, state, result, ask, accepted, acceptable, tone, request, team, lost, asksFirst, halted, barred, heldBy: holds.get(m.to) || '', added: added(m), sofar: m.takesOver && results.get(m.takesOver) || null,
+        alone: result?.kind === 'DONE' && !m.takenOverBy && takenOver.has(m.id) });
+    });
+    const rank = { attention: 0, running: 1, closed: 2 };
+    return items.sort((a, b) => rank[a.tone] - rank[b.tone] || b.index - a.index);
+  }
+
+  // Who did it and what the check came to.
+  const CHECKED = new Map(localize([['changed', '확인 작업자가 고침', 'corrected in the check'], ['same', '확인 작업자: 고칠 것 없음', 'checked: nothing to fix']]));
+  function checkedText({ m, id }) {
+    const said = CHECKED.get(checkOf(id));
+    return said ? [t(nameOf(firstOf(m.to)) + ' 작업', 'done by ' + nameOf(firstOf(m.to))), said] : [];
+  }
+  // What is known of it, in one line. A result is named only once there is one.
+  function taskFacts(x) {
+    const { m, state, result, request, sofar, team, added } = x, more = added.at(-1);
+    const addition = !more ? [] : [['added', t('덧붙임', 'Added'), [added.length > 1 ? t(added.length + '개 중 마지막', 'last of ' + added.length) : '', preview(more.body, 48),
+      x.tone === 'closed' ? '' : additionText(more)].filter(Boolean).join(' · '), '', more.id]];
+    if (request && request.state !== 'described') return [['state', t('상태', 'State'), requestText(request), x.tone === 'attention' ? 'wait' : ''],
+      ...(request.state === 'refused' && NEEDS.has(request.needs) ? [['needs', t('필요한 권한', 'Permission needed'), NEEDS.get(request.needs), '']] : []), ...addition];
+    const last = standing(result);
+    const resultText = !result ? sofar ? t('지금까지 결과 #', 'Result so far #') + sofar.id : ''
+      : (result.kind === 'DONE' ? t('결과 도착 #', 'Result arrived #') : t('중간 보고 #', 'Interim report #')) + last.id + (last === result ? '' : t(' · 확인 #', ' · checked in #') + result.id);
+    const shown = x.halted ? stoppedText(workerOf(m.to)) : workerOf(m.to)?.dotWait ? silentText() : workerOf(m.to)?.seat ? t('빈자리를 기다림', 'Waits for a free place') : team?.waiting && team.active ? waitingText(team) : sofar && x.tone === 'running' ? t(nameOf(firstOf(m.to)) + ' 작업 끝 · 확인 작업자가 보는 중', nameOf(firstOf(m.to)) + ' is done · its result is being checked')
+      : [unstarted(x) ? REQUESTS.get('failed') : stateText(m) || (request ? REQUESTS.get('described') : t('추적 안 됨', 'Not tracked')), ...(result?.kind === 'DONE' ? checkedText(x) : [])].join(' · ');
+    const worker = x.tone === 'closed' ? null : workerOf(m.to), activity = activityText(worker);
+    // Its worker was at work when last heard of, and with a Dot that does not answer that may be long over. In few words: nothing may move.
+    const away = !x.halted && worker?.state === 'busy' && !worker.attention && !worker.dotWait && noteAt(worker.dot);
+    return [
+      ['state', t('상태', 'State'), away ? t('Dot ', 'Dot: ') + DOT_SHORT.get(away.state) : shown, x.tone === 'attention' && !x.acceptable ? 'wait' : ''],
+      ...(resultText ? [['result', t('결과', 'Result'), resultText, result ? 'ok' : '', (last || sofar).id]] : []),
+      // That nothing is checked here is said once, above the tasks.
+      ...(x.accepted && state !== 'accepted' ? [['accept', t('수락', 'Acceptance'), t('수락함', 'Accepted'), 'ok']] : []),
+      ...addition,
+      ...(activity ? [['activity', t('PC에서 마지막 움직임', 'Last action on the PC'), activity, '']] : [])
+    ];
+  }
+
+  // One short next step, only where the owner has something to do or must not do something.
+  function taskNext(x) {
+    const { m, state, request } = x;
+    if (m.reviewPending) return t('첫 완료 보고를 받았습니다. 후속 검토자가 인계받기 전에는 완료가 아닙니다.', 'The first result arrived. It is not final until the review is handed over.');
+    if (m.deliveryConflict) return t('전달 결과 충돌: Dot은 시작을 거절했다고 했지만 작업자 보고가 도착했습니다. 다시 맡기기 전에 두 보고를 확인하세요.', 'Delivery conflict: the Dot declined the start, but the worker reported. Check both reports before assigning it again.');
+    if (request?.state === 'describing') return t('정리가 끝나면 작업자가 시작합니다.', 'The worker starts once that is done.');
+    if (request?.state === 'question') return t('아직 시작하지 않았습니다. 답을 더해 다시 보내세요.', 'Nothing has started. Add your answer and send it again.');
+    if (request?.state === 'refused') return codeText(request.reason) || codeText('unreadable');
+    if (unstarted(x)) return FULL.test(m.dotReport || '') ? fullText() : noAnswer(m.dotReport) || t('이 작업은 시작되지 않았습니다. Dot 보고를 본 뒤 다시 맡기세요.', 'This task did not start. Read the Dot report, then assign it again.');
+    if (request?.state === 'failed') return (FULL.test(request.reason || '') ? fullText() : codeText(request.code)) || t('고쳐서 다시 보내거나 다른 작업자에게 맡기세요.', 'Edit it and send it again, or give it to another worker.');
+    if (missed(x)) return t('시간 안에 시작하지 못해 실행되지 않았습니다. 필요하면 다시 보내세요.', 'It did not start in time, so nothing ran. Send it again if you still need it.');
+    if (x.asksFirst) return t('맡긴 일 하나가 승인을 기다립니다. 승인하면 PC에서 시작합니다.', 'One part waits for your approval to start on the PC.');
+    if (x.lost?.stage) return t('PC에서 맡긴 일 하나가 어떻게 됐는지 확인되지 않았습니다. 그 지시를 철회하면 리드가 이어 갑니다.',
+      'What became of one part on the PC is not known. Withdraw that instruction and the lead goes on.');
+    if (x.lost) return t('맡긴 일 하나가 시작됐는지 확인되지 않았습니다. 받는 대상에서 그 작업자를 끝내면 리드가 이어 갑니다.',
+      'Whether one part has started is not known. End that worker under Recipients and the lead goes on.');
+    if (x.ask && x.team?.parts.some(p => p.ask === x.ask.id)) return t('Dot이 리드를 다시 시작하지 않았습니다. 답하면 이어서 합니다.', 'The Dot did not continue the lead. Your answer lets it go on.');
+    if (x.ask) return x.ask.kind === 'BLOCKED' ? t('답하면 이어서 진행합니다.', 'It goes on once you answer.') : t('질문에 답하면 진행됩니다.', 'Answer the question to continue.');
+    if (state === 'uncertain') return [historyOpen()
+      ? t('PC가 실행했는지 확인되지 않았습니다. 전체 기록에서 이 작업의 기록을 본 뒤 다시 보낼지 정하세요. 늦다고 다시 보내지 마세요.',
+        'Madang could not confirm whether the PC ran it. Check this task in Full history before resending. Don’t resend just because it’s slow.')
+      : t('PC가 실행했는지 확인되지 않았습니다. 아래 기록에서 결과나 보고가 왔는지 본 뒤 다시 보낼지 정하세요. 늦다고 다시 보내지 마세요.',
+        'Madang could not confirm whether the PC ran it. Check the messages below for a result or report before resending. Don’t resend just because it’s slow.'),
+      x.heldBy ? t('확인한 뒤 이 지시에서 작업 중지를 누르세요. 그때까지 이 에이전트는 다음 지시를 시작하지 않습니다.',
+        'Then press Stop work on this instruction. Until you do, this agent starts no other instruction.') : ''].filter(Boolean).join(' ');
+    if (state === 'queued' && x.heldBy) return t('앞의 #' + x.heldBy + ' 지시가 실행됐는지 확인되지 않아 기다립니다. 확인한 뒤 #' + x.heldBy + ' 지시에서 작업 중지를 누르면 시작합니다.',
+      'It waits because Madang could not confirm whether #' + x.heldBy + ' ran. Check that, then press Stop work on #' + x.heldBy + ' and this one starts.');
+    if (state === 'question' && targetOf(m.to)?.barred) return window.madangPermission.barred(now.room.permission);
+    // Only an agent that asked waits for an answer, and then `ask` is set.
+    if (state === 'blocked') return can(m, 'replace')
+      ? t('일을 마치지 못하고 멈췄습니다. 보고를 읽은 뒤 이 지시에서 지시 교체를 눌러 다시 맡기세요.', 'It stopped before the work was done. Read the report, then press Replace instruction on this one to assign it again.')
+      : t('일을 마치지 못하고 멈췄습니다. 보고를 읽어 보세요.', 'It stopped before the work was done. Read the report.');
+    if (x.acceptable) return t('결과를 보고 수락 여부를 정하세요.', 'Review the result, then decide.');
+    if (x.alone) return t('확인을 마치지 못해 이 결과로 끝났습니다.', 'The check did not finish, so this result is the last.');
+    if (x.tone === 'closed') return '';
+    if (x.barred) return unreadableText();
+    if (state === 'awaiting') return t('승인하거나 거부하세요. 보낸 뒤 10분 안에 승인해 시작하지 않으면 실행되지 않습니다.', 'Approve or deny it. Unless it is approved and starts within 10 minutes of sending, it does not run.');
+    if (state === 'unread') return t('이 에이전트가 방의 메일을 읽으면 전달됩니다. 꺼져 있으면 켜질 때까지 기다립니다.', 'The agent gets this when it reads its mail in the room. While it is off, the instruction waits.');
+    if (state === 'pc_wait') return t('PC가 연결되면 전달됩니다. 보낸 뒤 24시간 안에 연결되지 않으면 실행되지 않습니다.', 'Delivered when the PC connects. If it does not connect within 24 hours of sending, nothing runs.');
+    if (workerOf(x.m.to)?.dotWait) return t('Dot이 답하지 않아 기다립니다. 답이 오면 자동으로 시작합니다. 늦어도 ' + when(workerOf(x.m.to).dotWait) + '까지 기다립니다.',
+      'It waits because the Dot does not answer. It starts by itself once the Dot does, and waits until ' + when(workerOf(x.m.to).dotWait) + ' at most.');
+    if (workerOf(x.m.to)?.seat) return t('ChatGPT가 이 Dot의 작업자를 더 받지 않아 기다립니다. 다른 작업자가 끝나면 자동으로 시작합니다. 늦어도 ' + clock(workerOf(x.m.to).seat) + '에 다시 시도합니다. 한 Dot에서는 서브에이전트까지 보통 6명이 동시에 일합니다.',
+      'ChatGPT takes no more workers for this Dot now. It starts by itself when another worker ends, and is tried again by ' + clock(workerOf(x.m.to).seat) + '. Usually six can be at work at once, subagents included.') + othersText(dotWorkOf(targetOf(workerOf(x.m.to).dot))?.others);
+    if (x.halted && workerOf(x.m.to).neverStarted) return [t('ChatGPT가 작업자를 시작하자마자 끝냈습니다. 이 작업자가 한 일은 없습니다.', 'ChatGPT ended the worker as soon as it started. This worker did nothing.'),
+      directsDots() && t('받는 대상에서 이 작업자를 끝내고 다시 맡기세요. 모델이나 추론 수준에 관한 오류라면 다른 것을 고르세요.', 'End it under Recipients and assign the task again. If the error is about the model or the reasoning level, choose another.')].filter(Boolean).join(' ');
+    if (x.halted) return [t('ChatGPT에서는 작업자의 차례가 끝났는데 완료 보고가 오지 않았습니다. 저절로 이어지지 않습니다.', 'In ChatGPT the worker’s turn has ended, but no final report came. It does not go on by itself.'),
+      x.result ? t('마지막 보고와 결과를 확인하세요.', 'Look at its last report and the result.') : '',
+      directsDots() && t('더 할 일이 있으면 받는 대상에서 이 작업자를 끝내고 다시 맡기세요.', 'If work is left, end the worker under Recipients and assign it again.')].filter(Boolean).join(' ');
+    const since = quietSince(workerOf(x.m.to));
+    if (since) return [t('작업자에게서 ' + since + ' 이후 소식이 없습니다. 아직 일하고 있을 수도 있습니다.', 'No word from the worker since ' + since + '. It may still be at work.'),
+      x.result ? t('마지막 보고를 읽고 결과를 직접 확인해 보세요.', 'Read its last report and look at the result.') : '',
+      directsDots() && t('받는 대상에서 상태를 묻거나 작업자를 끝낼 수 있습니다.', 'Under Recipients you can ask for its status or end it.')].filter(Boolean).join(' ');
+    return '';
+  }
+
+  // What the request was asked back or stopped by, apart from the owner's own text in the title.
+  function taskDetail(x) {
+    const { m, request } = x;
+    if (unstarted(x)) return noAnswer(m.dotReport) ? ['', ''] : [t('Dot 보고', 'Dot report'), m.dotReport || t('이유를 적지 않았습니다.', 'It gave no reason.')];
+    if (request?.state === 'question') return ['', request.question];
+    if (request?.state === 'failed') return [t('Dot 보고', 'Dot report'), request.reason];
+    if (x.halted && workerOf(m.to).stopReason) return [t('ChatGPT의 오류', 'Error from ChatGPT'), workerOf(m.to).stopReason];
+    if (x.ask) return [(x.ask.kind === 'BLOCKED' ? t('필요한 것', 'What it needs') : t('질문', 'Question')) + ' #' + x.ask.id, preview(textOf(x.ask.body), 200)];
+    return ['', ''];
+  }
+  function nameTasks(items) {
+    const names = namesOf(items.map(x => x.m), 100);
+    return items.map(x => ({ ...x, name: names.get(x.m.id) }));
+  }
+
+  function makeTask() {
+    const li = create('li'), head = create('p'), to = button(() => showOnly(li.who, to)), title = create('span'), scope = makeScope();
+    const facts = create('dl'), detail = create('p'), detailName = create('strong'), detailText = create('span'), next = create('p'), actions = create('div'), foot = create('div');
+    li.className = 'task';
+    detail.className = 'task-detail';
+    detail.append(detailName, ' ', detailText);
+    head.className = 'task-head';
+    to.className = 'task-to who';
+    to.title = t('이 참여자의 기록만 보기', 'Show only the messages of this participant');
+    title.className = 'task-title';
+    title.append(create('span'), create('span'));
+    facts.className = 'task-facts';
+    next.className = 'task-next';
+    actions.className = 'task-actions';
+    const jump = button(() => li.jumpId && (now.watch ? jumpTo : openTask)(li.jumpId));
+    jump.className = 'quiet small task-jump';
+    head.append(to, title, jump);
+    const answer = button(() => li.askId && act(li.askId, 'answer'));
+    answer.className = 'small';
+    answer.dataset.write = 'true';
+    answer.textContent = t('답변', 'Answer');
+    const add = button(() => li.addsTo && addTo(li.addsTo));
+    add.className = 'small task-add';
+    add.dataset.write = 'true';
+    add.textContent = t('덧붙이기', 'Add to it');
+    const accept = button(() => li.resultId && act(li.resultId, 'accept'));
+    accept.className = 'small';
+    accept.dataset.write = 'true';
+    accept.textContent = t('수락', 'Accept');
+    const go = button(() => goOn(li.who));
+    go.className = 'small task-go';
+    go.dataset.write = 'true';
+    // Ways out of a task the console cannot settle here: the full record, or the approval waiting for it.
+    const record = button(() => openHistory(now.job));
+    record.className = 'quiet small task-history';
+    record.textContent = t(FULL_HISTORY + '에서 보기', 'Open in ' + FULL_HISTORY);
+    const approve = button(() => window.madangPermissions.focus());
+    approve.className = 'small task-approve';
+    approve.textContent = t('승인 요청 보기', 'Show the approval request');
+    const away = button(() => {
+      const at = [...taskList.children].indexOf(li);
+      putAway.add(li.dataset.key);
+      paintAway();
+      // The pressed button is gone, so the focus goes on to the next card, or to the finished tasks.
+      const next = taskList.children[Math.min(at, taskList.children.length - 1)];
+      if (!li.contains(document.activeElement) || !li.isConnected) (next?.querySelector('button:not([hidden]):not(:disabled)') || taskMore).focus();
+      tell(t('치웠습니다. 끝난 작업에 있습니다.', 'Put away. It is among the finished tasks.'));
+    });
+    away.className = 'quiet small';
+    away.textContent = t('치우기', 'Put away');
+    const again = button(() => putBack(li.dataset.key));
+    again.className = 'small task-again';
+    again.dataset.write = 'true';
+    again.textContent = t('고쳐서 다시 보내기', 'Edit and send again');
+    actions.append(away, answer, add, accept, go, approve, record, again);
+    const parts = create('section'), partsName = create('h3'), partsList = create('ul');
+    parts.className = 'task-parts';
+    partsName.textContent = t('맡긴 일', 'Parts');
+    parts.append(partsName, partsList);
+    foot.className = 'task-foot';
+    foot.append(next, actions);
+    li.append(head, facts, scope, detail, parts, foot);
+    li.parts = { parts, partsList, to, title, facts, detail, detailName, detailText, scope, next, jump, away, again, answer, add, accept, go, approve, record };
+    return li;
+  }
+
+  // One part of a lead's task: who does it, what it may do, what for and how it stands. Opened, it shows the whole report.
+  function makePart() {
+    const li = create('li'), box = create('details'), line = create('summary'), said = create('pre');
+    const [n, whom, what, state] = ['n', 'who', 'what', 'state'].map(name => {
+      const span = create('span');
+      span.className = 'part-' + name;
+      line.append(span);
+      return span;
+    });
+    const jump = button(() => li.room ? openRoom(li.room) : jumpTo(li.jumpId));
+    jump.className = 'quiet small';
+    box.append(line, said, jump);
+    li.append(box);
+    li.parts = { box, n, whom, what, state, said, jump };
+    return li;
+  }
+  // Stages and the lead belong to one project, including after a stage's room is closed.
+  const stageName = room => projectRoomName(fleet.projectName(now.room?.hostId, now.room?.projectId), room);
+  function updatePart(li, { p, i, team }) {
+    const x = li.parts, dot = dotOf(team, p);
+    const w = p.state === 'working' ? workerOf(p.worker) : null, lost = lostPart(p);
+    li.dataset.state = lost ? 'uncertain' : p.state;
+    setText(x.n, String(i + 1));
+    setText(x.whom, [dot && who(dot), p.worker && p.worker !== dot && p.reason !== 'no_seat' ? nameOf(p.worker) : ''].filter(Boolean).join(' · '));
+    // A part of a stage is done in that stage's room.
+    const label = p.job && stageName(p.room), there = label && theRoom(label);
+    setText(x.what, [NEEDS.get(p.needs), p.purpose, there].filter(Boolean).join(' · '));
+    setText(x.state, [lost ? WORDS.attention.uncertain : PC_STAGES.get(p.stage) || (p.reason === 'no_seat' ? t('빈자리를 기다림', 'Waiting for a free seat') : PART_STATES.get(p.state)), w && activityText(w), quietChip(w)?.text].filter(Boolean).join(' · '));
+    const report = find(p.result), why = p.reason && (PART_REASONS.get(p.reason) || codeText(p.reason) || p.reason);
+    setText(x.said, report ? saidIn(report) : p.result && there ? t('보고는 ' + there + '에 있습니다.', 'The report is in ' + there + '.') : p.result ? t('#' + p.result + ' 보고가 왔습니다.', 'Report #' + p.result + ' has arrived.')
+      : why || (p.material ? t('볼 자료: ', 'Material: ') + p.material : t('아직 보고가 없습니다.', 'No report yet.')));
+    const unread = p.result && !report;
+    li.room = p.job || '';
+    li.jumpId = unread ? p.result : p.task || p.ask;
+    setText(x.jump, p.job ? there ? t(there + ' 열기', 'Open ' + there) : t('방 열기', 'Open room') : unread ? t('보고 보기', 'Show the report') : t('맡긴 글 보기', 'Show what it was asked'));
+    x.jump.setAttribute('aria-label', x.jump.textContent + ' · ' + (i + 1));
+    x.jump.hidden = !li.room && !li.jumpId;
+  }
+
+  function updateTask(li, x) {
+    const p = li.parts, m = x.m;
+    li.dataset.tone = x.tone;
+    li.who = firstOf(m.to);
+    li.jumpId = standing(x.result)?.id || x.ask?.id || x.sofar?.id || m.id;
+    li.askId = x.ask?.id || '';
+    li.resultId = x.acceptable ? x.result.id : '';
+    const team = x.team;
+    setText(p.to, team ? [t('닷 리드', 'Lead'), team.helpers[0], nameOf(li.who)].filter(Boolean).join(' · ') : who(li.who));
+    p.to.setAttribute('aria-pressed', String(now.only === who(li.who)));
+    p.parts.hidden = !team?.parts.length;
+    sync(p.partsList, (team?.parts || []).map((p, i) => ({ p, i, team })), r => r.p.ask + ':' + r.p.n, makePart, updatePart);
+    setText(p.title.firstChild, '#' + x.id + ' · ');
+    setText(p.title.lastChild, x.name);
+    redraw(p.facts, taskFacts(x).map(([facet, name, value, tone, id]) => {
+      const row = create('div'), dd = create('dd');
+      row.dataset.key = row.dataset.facet = facet;
+      if (tone) row.dataset.tone = tone;
+      if (id) {
+        const open = button(() => (now.watch ? jumpTo : openTask)(id));
+        open.className = 'fact-open';
+        open.textContent = value;
+        dd.append(open);
+      } else dd.textContent = value;
+      row.append(create('dt', '', name), dd);
+      return row;
+    }));
+    const [name, text] = taskDetail(x);
+    p.detail.hidden = typeof text !== 'string' || !text;
+    setText(p.detailName, name);
+    setText(p.detailText, p.detail.hidden ? '' : text);
+    paintScope(p.scope, find(x.id) || m);
+    const stopped = isStopped(x.request) || missed(x);
+    p.again.hidden = !stopped;
+    p.again.setAttribute('aria-label', p.again.textContent + ' · #' + m.id);
+    p.away.hidden = !stopped && !unstarted(x) || x.tone === 'closed';
+    p.away.setAttribute('aria-label', p.away.textContent + ' · #' + m.id);
+    const hint = taskNext(x);
+    setText(p.next, hint);
+    p.next.hidden = !hint;
+    setText(p.jump, x.result ? t('결과 보기', 'Show result') : x.ask ? t('질문 보기', 'Show question') : x.sofar ? t('지금까지 결과 보기', 'Show result so far') : t('지시 보기', 'Show instruction'));
+    p.jump.setAttribute('aria-label', p.jump.textContent + ' · #' + li.jumpId);
+    p.answer.hidden = !li.askId;
+    p.answer.setAttribute('aria-label', t('답변 · 질문 #', 'Answer · question #') + li.askId);
+    const at = x.tone === 'closed' ? null : workerOf(m.to);
+    li.addsTo = at?.canAdd && workerTask(at) === m.id ? at.id : '';
+    p.add.hidden = !li.addsTo;
+    p.add.setAttribute('aria-label', p.add.textContent + ' · #' + m.id);
+    const next = x.result?.kind === 'DONE' && x.tone !== 'running' ? nextFor(li.who) : null;
+    p.go.hidden = !next;
+    setText(p.go, next?.text || '');
+    p.go.setAttribute('aria-label', p.go.textContent + ' · #' + x.id);
+    p.accept.hidden = !li.resultId;
+    p.accept.setAttribute('aria-label', t('수락 · 결과 #', 'Accept · result #') + li.resultId);
+    p.record.hidden = x.state !== 'uncertain' || !historyOpen();
+    p.record.setAttribute('aria-label', t('전체 기록에서 보기 · 지시 #', 'Open in Full history · instruction #') + m.id);
+    p.approve.hidden = x.state !== 'awaiting';
+    p.approve.setAttribute('aria-label', t('승인 요청 보기 · 지시 #', 'Show the approval request · instruction #') + m.id);
+  }
+
+  const stageOf = $('stage-of');
+  stageOf.lastElementChild.addEventListener('click', () => openRoom(stageOf.job));
+  function paintTasks() {
+    if (!taskList || !now.room) return;
+    const led = teams().find(x => x.from && x.active) || teams().find(x => x.from);
+    stageOf.hidden = !led || !!now.watch;
+    if (led) {
+      const [said, go] = stageOf.children, home = stageName(led.from.room);
+      setText(said, t('이 방은 닷 리드가 이끄는 일의 한 단계입니다.', 'This room holds one stage of the work of a lead on a Dot.'));
+      setText(go, home ? t('리드가 있는 ' + theRoom(home) + ' 열기', 'Open the lead’s ' + theRoom(home)) : t('리드가 있는 방 열기', 'Open the lead’s room'));
+      stageOf.job = led.from.job;
+    }
+    const only = now.watch && new Set(taskMessages(now.watch.id).map(m => m.id)), all = taskItems().filter(x => !only || only.has(x.m.id));
+    // A room without tasks shows no task panel at all.
+    taskPanel.hidden = !all.length;
+    const open = all.filter(x => x.tone !== 'closed');
+    const finished = all.length - open.length;
+    const attention = open.filter(x => x.tone === 'attention').length;
+    const shown = only ? all : showFinished ? all.slice(0, open.length + 20) : open.slice(0, 20);
+    sync(taskList, nameTasks(shown), x => x.key, makeTask, updateTask, t('진행 중인 작업 없음', 'Nothing running'));
+    const counts = [
+      [attention, t('확인 필요 ', '') + attention + t('', ' need you')],
+      [open.length - attention, t('진행 중 ', '') + (open.length - attention) + t('', ' running')],
+      [finished, t('끝남 ', '') + finished + t('', ' finished')]
+    ].filter(([n]) => n).map(([, text]) => text);
+    setText(taskSummary, counts.join(' · '));
+    taskMore.hidden = !finished || !!only;
+    taskMore.setAttribute('aria-expanded', String(showFinished));
+    setText(taskMore, showFinished ? t('끝난 작업 숨기기', 'Hide finished tasks') : t('끝난 작업 ' + finished + '개 보기', 'Show ' + finished + ' finished'));
+  }
+  taskMore?.addEventListener('click', () => {
+    showFinished = !showFinished;
+    paintTasks();
+    controls();
+  });
+
+  return { isPutAway, putRequestAway, showTasks, lock: lockTasks, clear: clearFinished, clearTasks, paint: paintTasks };
+}

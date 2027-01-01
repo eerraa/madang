@@ -1,0 +1,258 @@
+// The project chooser and what belongs to it: PCs, projects, rooms, model and effort for each PC agent, presets and pairing.
+// app.js drives this through window.madangFleet. Dot rooms and rooms made outside the console carry no providerId, so
+// nothing here changes how they look or what they send.
+// This part owns the connection to app.js and the opening of a room, and wires the other parts together.
+function startFleet() {
+  let ctx = null; // what app.js hands over while signed in
+  let opening = ''; // the project whose room is being opened: 'hostId/projectId', with \0 and the name of a new room
+  // What the chooser shows at this moment, for every part to read. Each value has one owner, who alone changes it.
+  const now = {
+    get ctx() { return ctx; }, get opening() { return opening; },
+    get hosts() { return pcs.hosts; }, get presets() { return pcs.presets; }, get state() { return pcs.state; }, get stale() { return !!pcs.problem; },
+    get room() { return roomlist.room; }, get view() { return chooser.view; }, get hostPick() { return chooser.hostPick; },
+    get roomsSheet() { return rooms.roomsSheet; }, get roomsAt() { return rooms.roomsAt; }
+  };
+
+  const page = createPage();
+  const dom = createDom({ page });
+  const words = createWords({ dom });
+  const read = createRead({ dom, words });
+  const pcs = createPcs({ dom, words, read, now, paintChooser: () => chooser.paint() });
+  const roomlist = createRoomlist({ dom, words, read, pcs, now });
+  const picker = createPicker({ dom, words, read });
+  const run = createRun({ dom, words, read });
+  const link = createLink({ dom, words, pcs, roomlist, now });
+  const manage = createManage({
+    dom, words, read, roomlist, now, hide: back => chooser.hide(back), selectRoom,
+    roomsNote: (message, tone) => rooms.roomsNote(message, tone), paintRooms: () => rooms.paint(),
+    rowOf: job => rooms.rowOf(job), expiredInSheet: mine => rooms.expiredInSheet(mine),
+    loadClosed: again => closed.loadClosed(again), addClosed: (job, name) => closed.addClosed(job, name),
+    dropClosed: job => closed.dropClosed(job), clearClosed: () => closed.clear()
+  });
+  const closed = createClosed({
+    dom, words, read, roomlist, manage, now, paintRooms: () => rooms.paint(),
+    expiredInSheet: mine => rooms.expiredInSheet(mine)
+  });
+  const rooms = createRooms({
+    dom, words, read, pcs, roomlist, manage, closed, now, show: () => chooser.show(), openProject, selectRoom
+  });
+  const folders = createFolders({
+    dom, read, pcs, roomlist, now, openRooms: rooms.openRooms, openProjectSheet: (...args) => projects.openProjectSheet(...args)
+  });
+  const projects = createProjects({
+    dom, read, pcs, roomlist, now, paintChooser: () => chooser.paint(), closeSheets, roomsOpener: rooms.opener,
+    openRooms: rooms.openRooms, foldersOpener: folders.opener, unfoldClosed: hostId => cards.unfoldClosed(hostId),
+    focusProject: (...args) => chooser.focusProject(...args)
+  });
+  const cards = createCards({
+    dom, words, pcs, roomlist, now, paintChooser: () => chooser.paint(), openProject, openRooms: rooms.openRooms,
+    openFolders: folders.openFolders, openProjectSheet: projects.openProjectSheet
+  });
+  const openrooms = createOpenrooms({
+    dom, pcs, roomlist, now, connectRoom: link.connectRoom, paintChooser: () => chooser.paint(), selectRoom
+  });
+  const chooser = createChooser({
+    dom, words, pcs, roomlist, now, paintOpenRooms: openrooms.paint, makeHost: cards.makeHost, updateHost: cards.updateHost
+  });
+  const choices = createChoices({
+    dom, words, read, pcs, roomlist, picker, now, openPresets: seed => presets.openPresets(seed)
+  });
+  const presets = createPresets({ dom, read, pcs, picker, now });
+  const pairing = createPairing({ dom, read, pcs, now, show: chooser.show, showEveryPC: chooser.showEveryPC });
+  const phone = createPhone({ dom, now });
+
+  const { $, t, explain, projectRoomName, theRoom, whenBack } = dom;
+  const { BUSY } = words;
+
+  // Opens the project's main room, or a new named room with extra = { roomName, requestId }.
+  // Resolves to { ok, message } so the sheets can show the outcome next to the control used. stayed: it was done, but another room is shown.
+  async function openProject(host, project, extra = {}) {
+    if (!ctx || opening) return { ok: false, message: '' };
+    if (ctx.blocked()) {
+      ctx.tell(BUSY);
+      return { ok: false, message: BUSY };
+    }
+    const mine = ctx, { picks } = ctx, back = whenBack();
+    const roomName = extra.roomName || '';
+    const shown = theRoom(projectRoomName(project.name, roomName));
+    // A viewing device can enter an existing room, but cannot create one through POST project.
+    if (!roomName && window.madangAccess === 'view') {
+      const job = roomlist.defaultJob(host.id, project.id);
+      const message = job ? selectRoom(job) : t('아직 열린 방이 없습니다. 이 기기에서는 방을 만들 수 없습니다.', 'No room is open yet. This device cannot create one.');
+      if (message) ctx.tell(message);
+      return { ok: !message, message };
+    }
+    opening = host.id + '/' + project.id + (roomName ? '\u0000' + roomName : '');
+    chooser.paint();
+    paintSheets();
+    ctx.tell(roomName ? t(shown + '을 만드는 중입니다…', 'Creating ' + shown + '…') : t(shown + '을 여는 중입니다…', 'Opening ' + shown + '…'));
+    const payload = { hostId: host.id, projectId: project.id };
+    if (roomName) Object.assign(payload, { roomName, requestId: extra.requestId });
+    try {
+      const result = await mine.request('project', payload);
+      if (ctx !== mine) return { ok: false, message: '' };
+      if (result?.ok !== true || typeof result.job !== 'string' || !result.job) throw new Error('Invalid project room');
+      roomlist.remember(result.job, host.id, project.id, roomName);
+      opening = '';
+      const made = roomName && t(shown + '을 만들었습니다.', 'Created ' + shown + '.');
+      // Another room was chosen meanwhile: the last choice counts.
+      if (mine.picks !== picks) {
+        closeSheets();
+        if (made) mine.tell(made);
+        return { ok: true, message: '', stayed: true };
+      }
+      if (!mine.open(result.job)) return { ok: false, message: BUSY };
+      leave();
+      const done = made || t(shown + '을 열었습니다.', 'Opened ' + shown + '.');
+      mine.tell(host.online ? done : done + ' ' + t(host.title + ' · 오프라인이라 지시는 연결된 뒤 시작됩니다.', host.title + ' is offline; instructions start once it connects.'));
+      back($('body'));
+      return { ok: true, message: '' };
+    } catch (err) {
+      if (ctx !== mine) return { ok: false, message: '' };
+      if (err?.status === 401) {
+        closeSheets();
+        mine.expired();
+        return { ok: false, message: '' };
+      }
+      // A deleted project (a card from an older list, or a folder chosen again) can be added back, never silently.
+      if (err?.code === 'project_deleted' && projects.offerRestore(mine, host, project)) return { ok: false, message: '' };
+      if (err?.code === 'project_deleted' || err?.code === 'project_closed') {
+        const gone = err.code === 'project_deleted'
+          ? t('이 프로젝트는 마당에서 삭제됐습니다. ‘작업 지시와 승인’ 권한이 있는 기기의 ‘프로젝트 추가’에서 새 프로젝트로 다시 추가할 수 있습니다.',
+            'This project was deleted from madang. A device with ‘Assign and approve’ access can add it again as a new project from ‘Add project’.')
+          : t('닫은 프로젝트입니다. PC 목록의 ‘닫은 프로젝트’에서 다시 연 뒤 쓰세요.', 'This project is closed. Reopen it under ‘Closed projects’ first.');
+        mine.tell(gone);
+        pcs.reload();
+        return { ok: false, message: gone };
+      }
+      const message = explain(err, err?.status === 409 && roomName
+        ? t('같은 이름의 방이 이미 있습니다. 목록에서 고르거나 다른 이름을 쓰세요.', 'A room with this name already exists. Choose it from the list or use another name.')
+        : err?.status === 404 || err?.status === 403
+          ? t('이 프로젝트를 열 수 없습니다. PC 목록을 새로 불러온 뒤 다시 고르세요.', 'This project cannot be opened. Reload the PC list and choose again.')
+          : roomName ? t('방을 만들지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not create the room. Wait a moment and try again.') : t('방을 열지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not open the room. Wait a moment and try again.'));
+      mine.tell(message);
+      if (err?.status === 404 || err?.status === 403) pcs.reload();
+      return { ok: false, message };
+    } finally {
+      if (ctx === mine) {
+        opening = '';
+        chooser.paint();
+        paintSheets();
+        back();
+      }
+    }
+  }
+
+  // Room history lists the newest message first, so an opened room starts at the top of the page.
+  function toTop() {
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+  }
+
+  // Switches to a named room that already exists; the chooser closes as with any opened room.
+  function selectRoom(job) {
+    if (!ctx) return '';
+    const shown = theRoom(roomlist.label(job, false));
+    if (ctx.blocked() || opening) return BUSY;
+    if (!ctx.open(job)) return BUSY;
+    leave();
+    ctx.tell(t(shown + '으로 옮겼습니다.', 'Moved to ' + shown + '.'));
+    $('body').focus({ preventScroll: true });
+    return '';
+  }
+
+  // To the room on screen, from wherever it was chosen.
+  function leave() {
+    closeSheets();
+    chooser.hide(false);
+    toTop();
+  }
+
+  function closeSheets() {
+    rooms.close();
+    folders.close();
+    projects.close();
+    link.close();
+  }
+  function paintSheets() {
+    rooms.repaint();
+    link.repaint();
+    folders.repaint();
+  }
+
+  // ---------- public interface for app.js ----------
+
+  let watchingRooms = () => {}; // draws the other screen that names the room
+  window.madangFleet = {
+    leave,
+    start(options) {
+      if (ctx === options) return;
+      ctx = options;
+      pcs.load();
+    },
+    // Everything the signed-in page held goes, each part its own.
+    stop() {
+      ctx = null;
+      opening = '';
+      pcs.clear();
+      roomlist.clear();
+      openrooms.clear();
+      cards.clear();
+      folders.clear();
+      closeSheets();
+      manage.clear();
+      presets.clear();
+      pairing.clear();
+      phone.close();
+      chooser.clear();
+      choices.clear();
+    },
+    // The PC list, which Console settings (navigation.js) shows as well. latestHosts() is null when it is older than its own pace or could not
+    // be read again.
+    get hosts() { return pcs.hosts; }, get hostsProblem() { return pcs.problem; },
+    loadHosts: pcs.load,
+    reload: pcs.reload,
+    latestHosts: pcs.latestHosts,
+    dropHost: pcs.dropHost,
+    watchHosts: pcs.watch,
+    watchRooms: draw => { watchingRooms = draw; },
+    // Called after every room list; with no room there is nothing else to show but the chooser.
+    rooms(list, pending, cut) {
+      if (!ctx) return;
+      roomlist.take(list, cut);
+      paintSheets();
+      // After app.js has filled the room list, so the "back to rooms" button reads it correctly.
+      queueMicrotask(() => {
+        if (!ctx) return;
+        if (!list.length && !pending) chooser.show(true);
+        else chooser.paint();
+        watchingRooms();
+      });
+    },
+    room(snapshot) {
+      roomlist.show(snapshot);
+      chooser.paint();
+      pcs.compare(snapshot);
+    },
+    label: roomlist.label,
+    projectName: pcs.projectName,
+    isPC: pcs.isPC,
+    name: roomlist.nameOf,
+    // What a PC is called; empty until the PC list has loaded.
+    hostName: id => pcs.hostOf(id)?.title || '',
+    targetNote(target) {
+      if (!pcs.isPC(target)) return '';
+      const p = pcs.providerOf(now.room?.hostId, target.providerId);
+      return p ? p.name : target.providerId;
+    },
+    compose: choices.paint,
+    selections: choices.selections,
+    problem: choices.problem,
+    manageRooms: rooms.manageRooms,
+    connectRoom: link.connectRoom,
+    showing: () => now.view,
+    show: () => chooser.show(),
+    hide: chooser.hide,
+    makeRun: run.makeRun,
+    paintRun: run.paintRun
+  };
+}

@@ -1,0 +1,160 @@
+// Texts the page writes into the box for the owner, to be edited and sent: an excerpt or a handover from a result, and a request that
+// did not start. Nothing is sent by it.
+function createHandover({
+  dom, words, notice, access, record, people, drafts, now, fleet, handoverTargets, controls, dotReady, pickDot, paintTargets
+}) {
+  const { $, t } = dom;
+  const { deviceText } = words;
+  const { tell } = notice;
+  const { viewOnly } = access;
+  const { find, targetOf, rootOf, latestThread, isResult, isAnyResult, ownerText, saidIn, requestOf, teams } = record;
+  const { who, infoOf, workerOf } = people;
+  const { remember, restore } = drafts;
+  const history = $('history'), body = $('body');
+
+  const clip = (value, max) => {
+    const chars = Array.from(String(value || '').trim());
+    return chars.length > max ? chars.slice(0, max).join('').trimEnd() + t('\n…(이하 생략)', '\n…(truncated)') : chars.join('');
+  };
+  // What is being written in the box: its text and its files. Another draft takes the place of both, for the files were
+  // chosen for the recipient of that text.
+  const unsent = () => ({ text: !!now.draft.texts.get('compose')?.value.trim(), files: !!now.draft.attached.get('compose')?.length });
+  function mayReplace(ko, en) {
+    const { text, files } = unsent();
+    return !text && !files || window.confirm(t((text && files ? '쓰던 글과 첨부 목록을' : text ? '쓰던 글을' : '첨부 목록을') + ' 비우고 ' + ko + ' 넣을까요?',
+      (text ? 'Clear what you are writing' + (files ? ' and its attached files' : '') : 'Clear the attached files') + ' and put in ' + en + '?'));
+  }
+  function empty() {
+    now.draft.texts.delete('compose');
+    now.draft.attached.delete('compose');
+  }
+  // Owner-editable text, copied verbatim: no model call and no invented summary.
+  function excerpt(root, result) {
+    return [
+      t('[발췌 · 이전 대화 #' + root.id + '에서 원문 일부를 옮김, 자동 요약 아님]',
+        '[Excerpt · original text copied in part from earlier conversation #' + root.id + ', not an automatic summary]'),
+      '',
+      t('원래 지시 (#' + root.id + '):', 'Original instruction (#' + root.id + '):'),
+      clip(ownerText(root), 600),
+      '',
+      t('결과 (#' + result.id + '):', 'Result (#' + result.id + '):'),
+      clip(saidIn(result), 1500),
+      '',
+      '---',
+      t('이어서 할 일:', 'Next steps:'),
+      ''
+    ].join('\n');
+  }
+
+  function handoff(id) {
+    if (now.busy || now.pending || !now.fresh) return;
+    const result = find(id);
+    const root = result && isResult(result) ? rootOf(result) : null;
+    const target = root && targetOf(root.to);
+    if (!root || !target || target.disabled || !fleet.isPC(target)) {
+      tell(t('이 결과로 새 대화를 열 수 없습니다. 받는 대상이 지금 불가일 수 있습니다.',
+        'Can’t start a new conversation from this result. The recipient may be unavailable.'));
+      return;
+    }
+    remember();
+    if (!mayReplace('#' + root.id + ' 발췌를', 'an excerpt from #' + root.id)) return;
+    fleet.hide(false);
+    const others = [...now.draft.selected].some(t => t !== target.id);
+    now.draft.link = null;
+    now.draft.mode = 'send';
+    now.draft.selected = new Set([target.id]);
+    // A PC draft never keeps an earlier Dot choice: submitting it must not dispatch to a Dot worker.
+    now.draft.dot = null;
+    now.draft.session = { target: target.id, id: null, pick: root.id, choice: 'send', manual: true, stuck: '' };
+    now.draft.again = '';
+    empty();
+    restore(excerpt(root, result));
+    body.scrollTop = body.scrollHeight;
+    paintTargets();
+    controls();
+    tell(t('#' + root.id + ' 발췌를 새 대화 초안에 넣었습니다' + (others ? ' · 받는 대상: ' + who(target.id) : '') + '. 고친 뒤 보내세요.',
+      'Excerpt of #' + root.id + ' is in a new draft' + (others ? ' · to ' + who(target.id) + ' only' : '') + '. Edit, then send.'));
+    body.focus();
+  }
+
+  // Owner-editable text, copied verbatim with headings to fill in: no model call and no invented summary.
+  function handoverText(result, root) {
+    const lines = [
+      t('[인계 · ' + who(result.from) + '의 #' + result.id + '에서 원문 일부를 옮김, 자동 요약 아님]',
+        '[Handover · text copied in part from #' + result.id + ' by ' + who(result.from) + ', not an automatic summary]'),
+      ''
+    ];
+    if (root) lines.push(t('목표 (원래 지시 #' + root.id + ', ' + who(root.to) + '에게):', 'Goal (original instruction #' + root.id + ' to ' + who(root.to) + '):'),
+      clip(ownerText(root), 600), '');
+    lines.push(t('결과 (#' + result.id + ', ' + who(result.from) + '):', 'Result (#' + result.id + ' from ' + who(result.from) + '):'),
+      clip(saidIn(result), 1500), '',
+      t('확정한 결정:', 'Decisions made:'), '- ',
+      t('대상 파일과 버전:', 'Files and versions:'), '- ',
+      t('남은 질문:', 'Open questions:'), '- ', '',
+      '---', t('맡길 일:', 'What to do next:'), '');
+    return lines.join('\n');
+  }
+
+  // Writes a draft for the chosen recipient and stops there: only Send sends it.
+  function handover(resultId, key) {
+    if (now.busy || now.pending || !now.fresh) return;
+    if (viewOnly()) return tell(deviceText('device_access') || t('이 기기는 보기 전용입니다.', 'This device is view only.'));
+    const result = find(resultId);
+    const option = result && isAnyResult(result) ? handoverTargets(result).find(x => x.key === key) : null;
+    if (!option) {
+      tell(t('이 대상은 지금 받을 수 없습니다. 최신 기록을 보고 다시 고르세요.', 'This recipient can’t take it now. Check the latest messages and choose again.'));
+      return;
+    }
+    remember();
+    if (!mayReplace('#' + result.id + ' 인계 초안을', 'a handover draft from #' + result.id)) return;
+    fleet.hide(false);
+    now.draft.link = null;
+    now.draft.mode = 'send';
+    now.draft.selected = new Set(option.ids);
+    // A handover draft never keeps an earlier Dot choice: only the one just picked counts.
+    now.draft.dot = null;
+    now.draft.again = '';
+    if (option.dot) pickDot(option.dot);
+    // A PC recipient starts a new conversation: a handover never continues one by itself.
+    const single = option.ids.length === 1 ? targetOf(option.ids[0]) : null;
+    now.draft.session = single && fleet.isPC(single)
+      ? { target: single.id, id: null, pick: latestThread(single.id)?.id || null, choice: 'send', manual: true, stuck: '' } : null;
+    empty();
+    restore(handoverText(result, rootOf(result)));
+    body.scrollTop = body.scrollHeight;
+    for (const open of history.querySelectorAll('details.handover[open]')) open.open = false;
+    paintTargets();
+    controls();
+    tell(t(option.text + ' 인계 초안 · 아직 보내지 않음', 'Handover draft for ' + option.text + ' · not sent yet'));
+    body.focus();
+  }
+  function putBack(id) {
+    const m = find(id), r = requestOf(id);
+    if (!m || !r && String(m.state).toLowerCase() !== 'expired' || now.busy || now.pending || !now.fresh || viewOnly()) return;
+    remember();
+    const { text, files } = unsent();
+    if (text) return tell(t('쓰던 글을 그대로 두었습니다. 비운 뒤 다시 누르세요.', 'Kept what you were writing. Clear it and try again.'));
+    if (files) return tell(t('첨부한 파일을 그대로 두었습니다. 뺀 뒤 다시 누르세요.', 'Kept the files you attached. Remove them and try again.'));
+    fleet.hide(false);
+    Object.assign(now.draft, { link: null, mode: 'send', session: null, dot: null, suggest: false, again: id });
+    now.draft.selected.clear();
+    empty();
+    // The same worker while it is there; else a new one.
+    const led = teams().find(x => x.task === id);
+    const pc = !r && targetOf(m.to), agent = pc && !pc.disabled && infoOf(pc).kind !== 'dot';
+    if (agent) now.draft.selected.add(m.to);
+    const ways = !r ? workerOf(m.to) ? [{ kind: 'worker', id: m.to }] : [] : led ? [{ kind: 'spawn', dot: r.dot, lead: true, helpers: led.helpers.filter(x => x !== r.dot) }]
+      : workerOf(r.worker) ? [{ kind: 'worker', id: r.worker }]
+      : [{ kind: 'spawn', dot: r.dot }];
+    const way = ways.find(d => dotReady(d));
+    if (way) pickDot(way);
+    restore(ownerText(m));
+    paintTargets();
+    controls();
+    tell(way || agent ? t('글을 되돌려 놓았습니다. 고쳐서 다시 보내세요.', 'Your text is back. Edit it and send it again.')
+      : t('글을 되돌려 놓았습니다. 받는 대상을 고르세요.', 'Your text is back. Choose a recipient.'));
+    body.focus();
+  }
+
+  return { handoff, handover, putBack };
+}

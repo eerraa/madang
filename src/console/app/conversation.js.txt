@@ -1,0 +1,280 @@
+// Whether an instruction to one PC agent continues, branches or starts a conversation.
+function createConversation({ dom, words, notice, access, record, people, now, fleet, handoff, paintUsage, controls }) {
+  const { $, t, localize, create, setText, preview, button, ago } = dom;
+  const { EXCERPT_HINT, labels, stateText } = words;
+  const { tell } = notice;
+  const { viewOnly } = access;
+  const { find, can, targetOf, threadsOf, threadById, latestThread, resultOf, saidIn } = record;
+  const { who, textOf } = people;
+  const body = $('body'), op = $('op');
+
+  // Continue and branch may name a thread outside the loaded messages; every other action needs the message.
+  function planMessage(plan) {
+    if (plan.id === undefined) return null;
+    if (!now.draft.link && (plan.op === 'resume' || plan.op === 'fork')) return threadById(plan.id);
+    return find(plan.id) || null;
+  }
+  const usable = m => can(m, 'resume') || can(m, 'fork');
+
+  // A new work instruction to exactly one usable PC worker; Dots and several recipients always start new.
+  function singleTarget() {
+    if (now.draft.mode !== 'send' || now.draft.link || now.draft.selected.size !== 1) return null;
+    const target = targetOf([...now.draft.selected][0]);
+    return target && !target.disabled && fleet.isPC(target) ? target : null;
+  }
+
+  // What the submit button sends: an explicit link, the session choice, or the chosen mode.
+  function effective() {
+    if (now.draft.link) return { op: now.draft.link.op, id: now.draft.link.id };
+    const s = now.draft.session;
+    if (now.draft.mode === 'send' && s && s.choice !== 'send' && singleTarget()?.id === s.target) {
+      return { op: s.choice, id: s.id };
+    }
+    return { op: now.draft.mode, id: undefined };
+  }
+
+  // session: { target, id, pick, choice: 'resume' | 'fork' | 'send', manual, stuck }
+  //   id: the conversation the draft continues or branches (null for a new one);
+  //   pick: the conversation the picker shows, which 이어서 / 분기 act on;
+  //   stuck: the chosen conversation cannot take the chosen action now, and the owner has to choose.
+  function newSession(target, latest, candidate) {
+    return {
+      target, id: candidate, pick: candidate || latest?.id || null,
+      choice: candidate ? 'resume' : 'send', manual: false, stuck: ''
+    };
+  }
+
+  // Keep the session choice in step with the room without changing a written draft behind the owner's back.
+  // Only the most recent conversation is ever chosen automatically, and only for an empty, untouched draft.
+  function settle() {
+    // A linked reply or a note leaves the choice as it was for when the owner comes back.
+    if (now.busy || now.pending || !now.fresh || now.draft.link || now.draft.mode !== 'send') return;
+    const target = singleTarget();
+    if (!target) {
+      now.draft.session = null;
+      return;
+    }
+    const list = threadsOf(target.id);
+    const latest = list[0] || null;
+    const candidate = latest && can(latest, 'resume') ? latest.id : null;
+    const empty = !body.value.trim();
+    let s = now.draft.session;
+    if (!s || s.target !== target.id) {
+      now.draft.session = newSession(target.id, latest, candidate);
+      return;
+    }
+    // The picker keeps the owner's pick while it is listed; otherwise it shows the latest.
+    if (!list.some(x => x.id === s.pick)) s.pick = s.choice !== 'send' && s.id ? s.id : latest?.id || null;
+    if (s.choice === 'send') {
+      s.stuck = '';
+      // An untouched, empty draft may pick up a conversation that has just become resumable.
+      if (!s.manual && candidate && empty) Object.assign(s, { id: candidate, pick: candidate, choice: 'resume' });
+      return;
+    }
+    const pinned = threadById(s.id);
+    if (pinned && can(pinned, s.choice)) {
+      // Still valid: an untouched empty draft follows a newer conversation, anything else stays put.
+      if (!s.manual && empty && candidate && candidate !== s.id) Object.assign(s, { id: candidate, pick: candidate, choice: 'resume' });
+      s.stuck = '';
+      return;
+    }
+    if (!s.manual && empty) {
+      // Nothing written and nothing chosen: quietly fall back to what a fresh draft would do.
+      now.draft.session = newSession(target.id, latest, candidate);
+      return;
+    }
+    // Written or chosen by hand: keep the choice, block sending and ask the owner to decide.
+    const key = s.choice + '\u0000' + s.id;
+    if (s.stuck !== key) {
+      s.stuck = key;
+      tell(t('#' + s.id + ' 대화는 지금 ' + labels.get(s.choice) + ' 불가 · 다른 대화를 고르세요. 글은 그대로입니다.',
+        '#' + s.id + ' can’t take “' + labels.get(s.choice) + '” now · pick another conversation. Your text is kept.'));
+    }
+  }
+
+  function choose(choice) {
+    if (now.busy || now.pending || !now.fresh) return;
+    const target = singleTarget();
+    const s = now.draft.session;
+    if (!target || !s || s.target !== target.id) return;
+    if (choice === 'send') {
+      Object.assign(s, { id: null, choice, manual: true, stuck: '' });
+    } else {
+      const picked = threadById(s.pick) || latestThread(target.id);
+      if (!picked || picked.to !== target.id || !can(picked, choice)) return tell(t('이 대화는 지금 ' + labels.get(choice) + ' 불가',
+        '“' + labels.get(choice) + '” isn’t available for this conversation now.'));
+      Object.assign(s, { id: picked.id, pick: picked.id, choice, manual: true, stuck: '' });
+    }
+    controls();
+  }
+
+  // The picker changes which conversation 이어서 / 분기 act on. While a new conversation is chosen it
+  // only moves the focus; it never switches the draft to continuing by itself.
+  function pickThread(id) {
+    if (now.busy || now.pending || !now.fresh) return;
+    const target = singleTarget();
+    const s = now.draft.session;
+    if (!target || !s || s.target !== target.id) return;
+    const picked = threadById(id);
+    if (!picked || picked.to !== target.id) return;
+    s.pick = id;
+    s.manual = true;
+    if (s.choice !== 'send') {
+      const choice = can(picked, s.choice) ? s.choice : can(picked, 'resume') ? 'resume' : can(picked, 'fork') ? 'fork' : '';
+      if (choice) Object.assign(s, { id, choice, stuck: '' });
+      else Object.assign(s, { id, stuck: '' }); // settle() reports it as stuck: the owner picks again or starts new.
+    }
+    controls();
+  }
+  const turnsText = n => Number.isSafeInteger(n) && n > 0 ? t(n + '턴', n === 1 ? '1 turn' : n + ' turns') : '';
+  function threadLabel(m, latest) {
+    const parts = ['#' + m.id];
+    const turns = turnsText(m.turns);
+    if (turns) parts.push(turns);
+    const when = ago(Number(m.lastAt) || m.at);
+    if (when) parts.push(when);
+    if (m === latest) parts.push(t('최근', 'latest'));
+    if (!usable(m)) parts.push(stateText(m) || t('이어갈 수 없음', 'cannot continue'));
+    else if (!can(m, 'resume')) parts.push(t('분기만 가능', 'branch only'));
+    parts.push('“' + preview(textOf(saidIn(m)), 48) + '”');
+    return parts.join(' · ');
+  }
+
+  // Inserted under the send mode row: what the draft will do with the PC session, and a switch.
+  const sessionBar = create('div');
+  sessionBar.className = 'session-bar';
+  sessionBar.id = 'session';
+  sessionBar.hidden = true;
+  sessionBar.setAttribute('role', 'group');
+  sessionBar.setAttribute('aria-label', t('대화 이어가기', 'Conversation continuity'));
+  const sessionNote = create('p');
+  sessionNote.className = 'session-note';
+  sessionNote.id = 'session-note';
+  sessionNote.setAttribute('aria-live', 'polite');
+  // One PC recipient's recent conversations; shown only when there is more than one to choose from.
+  const sessionPicker = create('label');
+  sessionPicker.className = 'session-picker';
+  const pickerName = create('span');
+  pickerName.className = 'session-picker-name';
+  pickerName.textContent = t('대화', 'Conversation');
+  const sessionSelect = create('select');
+  sessionSelect.id = 'session-thread';
+  sessionSelect.setAttribute('aria-describedby', 'session-note');
+  sessionSelect.addEventListener('change', () => pickThread(sessionSelect.value));
+  sessionPicker.append(pickerName, sessionSelect);
+  const sessionSwitch = create('div');
+  sessionSwitch.className = 'session-switch';
+  const sessionButtons = {};
+  for (const [choice, text] of localize([['resume', '이어서', 'Continue'], ['fork', '대화 분기', 'Branch'], ['send', '새 대화', 'New conversation']])) {
+    const b = button(() => choose(choice));
+    b.className = 'session-choice';
+    b.dataset.choice = choice;
+    b.textContent = text;
+    b.setAttribute('aria-describedby', 'session-note');
+    sessionButtons[choice] = b;
+    sessionSwitch.append(b);
+  }
+  const sessionSeed = button(() => {
+    const s = now.draft.session;
+    const root = s && find(s.pick);
+    const result = root && resultOf(root);
+    if (result) handoff(result.id);
+  });
+  sessionSeed.className = 'quiet small session-seed';
+  sessionSeed.textContent = t('발췌해 새 대화', 'New from excerpt');
+  sessionSeed.title = EXCERPT_HINT;
+  // Token use reported for the shown conversation, and what continuing means for context and cache.
+  const sessionUsage = create('div');
+  sessionUsage.className = 'usage session-usage';
+  sessionUsage.hidden = true;
+  const sessionHelp = create('details');
+  sessionHelp.className = 'session-help';
+  const helpSummary = create('summary');
+  helpSummary.textContent = t('토큰 사용량과 설명', 'Token usage and details');
+  const helpText = create('p');
+  helpText.textContent = t(
+    '이어서: 같은 세션에서 전체 맥락으로 계속합니다. 분기: 맥락을 복사한 새 세션이며 원래 대화는 남습니다. 새 대화: 이전 맥락 없이 시작합니다. ' +
+    '제공자 캐시는 맥락 보존과 별개로, 같은 앞부분을 곧 다시 보낼 때만 토큰을 아낍니다. 오래 쉰 대화는 캐시가 끝나 전체 맥락이 다시 입력 토큰이 될 수 있습니다. ' +
+    '사용량은 PC가 보고한 값이며 비용은 추정하지 않습니다.',
+    'Continue: same session, full context. Branch: a new session with the context copied; the original stays. New: no earlier context. ' +
+    'The provider’s cache is not context; it only saves tokens when the same opening is sent again soon. After a long pause the whole context may count as input again. ' +
+    'Usage is what the PC reported; costs are not estimated.');
+  // Token counts stay one tap away with the explanation, so the bar keeps to the choice itself.
+  sessionHelp.append(helpSummary, sessionUsage, helpText);
+  sessionBar.append(sessionNote, sessionPicker, sessionSwitch, sessionSeed, sessionHelp);
+  (op.closest('.mode') || op).after(sessionBar);
+
+  function paintPicker(list, s, latest, locked) {
+    sessionPicker.hidden = list.length < 2;
+    if (sessionPicker.hidden) return;
+    const rows = list.map(m => [m.id, threadLabel(m, latest), !usable(m)]);
+    const sig = JSON.stringify(rows);
+    if (sessionSelect.dataset.sig !== sig) {
+      sessionSelect.dataset.sig = sig;
+      sessionSelect.replaceChildren(...rows.map(([id, text, off]) => {
+        const option = create('option');
+        option.value = id;
+        option.textContent = text;
+        // Running or finished-for-good conversations stay listed for orientation but cannot be picked.
+        option.disabled = off && id !== s.pick;
+        return option;
+      }));
+    }
+    if (sessionSelect.value !== s.pick) sessionSelect.value = s.pick || '';
+    sessionSelect.disabled = locked || !now.fresh;
+    sessionSelect.setAttribute('aria-label', t(who(s.target) + '의 최근 대화 ' + list.length + '개',
+      list.length + ' recent conversations with ' + who(s.target)));
+  }
+
+  function paintSession(locked) {
+    const target = singleTarget();
+    const s = now.draft.session;
+    const list = target ? threadsOf(target.id) : [];
+    const latest = list[0] || null;
+    if (!target || !s || s.target !== target.id || now.pending || !latest) {
+      sessionBar.hidden = true;
+      return;
+    }
+    sessionBar.hidden = false;
+    sessionBar.dataset.choice = s.choice;
+    sessionBar.dataset.stuck = String(!!s.stuck);
+    const shown = threadById(s.pick) || latest;
+    const offer = { resume: can(shown, 'resume'), fork: can(shown, 'fork'), send: true };
+    for (const [choice, b] of Object.entries(sessionButtons)) {
+      b.hidden = !offer[choice] && s.choice !== choice;
+      b.setAttribute('aria-pressed', String(s.choice === choice));
+      b.disabled = locked || !now.fresh;
+    }
+    sessionSwitch.hidden = Object.values(sessionButtons).filter(b => !b.hidden).length < 2;
+    paintPicker(list, s, latest, locked);
+    const pinned = s.id !== null ? threadById(s.id) : null;
+    const topic = m => '#' + m.id + ' “' + preview(saidIn(m), 40) + '”';
+    const older = m => m && m !== latest ? t(' (이전 대화)', ' (older)') : '';
+    const turns = m => turnsText(m?.turns) ? ' · ' + turnsText(m.turns) : '';
+    let note;
+    if (s.stuck) {
+      const state = (pinned && stateText(pinned)) || t('목록에 없음', 'no longer listed');
+      note = t(labels.get(s.choice) + ' 불가 · #' + s.id + ' · 지금 ‘' + state + '’ 상태. 다른 대화나 새 대화를 고르세요. 글은 그대로입니다.',
+        '“' + labels.get(s.choice) + '” unavailable · #' + s.id + ' is “' + state + '”. Pick another or a new conversation. Your text is kept.');
+    } else if (s.choice === 'resume' && pinned) {
+      note = t('같은 세션 · ' + topic(pinned) + older(pinned) + turns(pinned) + ' · 모델 그대로',
+        'Same session · ' + topic(pinned) + older(pinned) + turns(pinned) + ' · same model');
+    } else if (s.choice === 'fork' && pinned) {
+      note = t('맥락을 복사한 새 세션 · ' + topic(pinned) + older(pinned) + ' · 원래 대화는 남음',
+        'New session with copied context · ' + topic(pinned) + older(pinned) + ' · original kept');
+    } else if (offer.resume || offer.fork) {
+      note = t('새 대화 · 이전 맥락 없음', 'New conversation · no earlier context');
+    } else {
+      const state = stateText(shown) || t('진행 중', 'In progress');
+      note = t('새 대화 · ' + topic(shown) + ' · ‘' + state + '’ 상태라 이어갈 수 없음', 'New conversation · ' + topic(shown) + ' is “' + state + '”, so it can’t continue');
+    }
+    setText(sessionNote, note);
+    paintUsage(sessionUsage, pinned || shown);
+    const root = find(shown.id);
+    sessionSeed.hidden = s.choice !== 'send' || !root || !resultOf(root);
+    sessionSeed.disabled = locked || !now.fresh;
+    sessionBar.hidden = viewOnly();
+  }
+
+  return { planMessage, effective, settle, paint: paintSession };
+}

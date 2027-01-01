@@ -1,0 +1,162 @@
+// The closed rooms of a project and the work plan of its leads, in the rooms sheet.
+function createClosed({ dom, words, read, roomlist, manage, now, paintRooms, expiredInSheet }) {
+  const { t, dayTime, collator, create, setText, setAttr, button, sync, lastOnly, explain, theRoom } = dom;
+  const { roomNameOf, manageProblem } = words;
+  const { whenOf } = read;
+  const { roomInfo, canManage } = roomlist;
+  const { mg, startDelete, reopenRoom } = manage;
+
+  const closedRooms = { state: 'idle', rooms: [], open: false, error: '', plan: null, planOpen: false }, reads = lastOnly();
+  // The list of open rooms is read by itself, and may still have one that is closed by now, or have one again. So each drawing asks it anew.
+  const stillClosed = () => closedRooms.rooms.filter(r => !roomInfo.has(r.job));
+
+  function buildClosed() {
+    const box = create('div', 'room-closed');
+    box.hidden = true;
+    const toggle = button('room-closed-toggle');
+    const caret = create('span', 'room-closed-caret');
+    caret.setAttribute('aria-hidden', 'true');
+    const label = create('span', 'room-closed-label');
+    toggle.append(caret, label);
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-controls', 'fleet-closed-rooms');
+    toggle.addEventListener('click', () => {
+      closedRooms.open = !closedRooms.open;
+      paintClosed();
+    });
+    const stateRow = create('div', 'room-closed-state');
+    const state = create('span');
+    state.setAttribute('role', 'status');
+    state.setAttribute('aria-live', 'polite');
+    const retry = button('quiet room-closed-retry', t('다시 시도', 'Try again'), () => loadClosed(true));
+    stateRow.append(state, retry);
+    const list = create('ul', 'room-closed-list');
+    list.id = 'fleet-closed-rooms';
+    list.setAttribute('aria-label', t('닫은 방', 'Closed rooms'));
+    box.append(toggle, stateRow, list);
+    return { box, toggle, label, stateRow, state, retry, list };
+  }
+
+  // What the leads of this project leave each other: read here, written by them.
+  function buildPlan() {
+    const box = create('div', 'room-closed');
+    box.hidden = true;
+    const toggle = button('room-closed-toggle');
+    const caret = create('span', 'room-closed-caret'), label = create('span');
+    caret.setAttribute('aria-hidden', 'true');
+    toggle.append(caret, label);
+    toggle.setAttribute('aria-controls', 'fleet-project-plan');
+    toggle.addEventListener('click', () => {
+      closedRooms.planOpen = !closedRooms.planOpen;
+      paintClosed();
+    });
+    const body = create('div', 'room-plan');
+    body.id = 'fleet-project-plan';
+    const text = create('p', 'room-plan-text');
+    body.append(text, create('p', 'hint', t('리드가 적고 다음 리드가 이어받는 메모입니다. 고치고 싶으면 리드에게 말하세요.', 'Notes a lead writes and the next one goes on from. To change them, tell the lead.')));
+    box.append(toggle, body);
+    return { box, toggle, label, body, text };
+  }
+
+  function makeClosedRow() {
+    const li = create('li', 'room-closed-row');
+    const info = create('div', 'room-closed-info');
+    const name = create('span', 'room-closed-name'), when = create('span', 'room-closed-when');
+    info.append(name, when);
+    const reopen = button('room-reopen', t('다시 열기', 'Reopen'), () => li.item && reopenRoom(li.item));
+    const remove = button('room-closed-delete', t('삭제…', 'Delete…'), () => li.item && startDelete(li.item, 'closed'));
+    li.append(info, reopen, remove);
+    li.parts = { name, when, reopen, remove };
+    return li;
+  }
+  function updateClosedRow(li, item) {
+    li.item = item;
+    const { name, when, reopen, remove } = li.parts;
+    remove.hidden = !canManage();
+    remove.disabled = mg.busy || !!now.opening;
+    setAttr(remove, 'aria-label', t(theRoom(item.name) + ' 영구 삭제', 'Delete ' + theRoom(item.name) + ' permanently'));
+    setText(name, item.name);
+    const at = item.closedAt ? dayTime.format(item.closedAt) : '';
+    setText(when, at ? t(at + ' 닫음', 'Closed ' + at) : t('닫음', 'Closed'));
+    const going = mg.busy && mg.pressed === 'reopen\u0000' + item.job;
+    reopen.hidden = !canManage();
+    reopen.disabled = mg.busy || !!now.opening;
+    setAttr(reopen, 'aria-busy', going ? 'true' : null);
+    setText(reopen, going ? t('여는 중…', 'Reopening…') : t('다시 열기', 'Reopen'));
+    setAttr(reopen, 'aria-label', t(theRoom(item.name) + ' 다시 열기', 'Reopen ' + theRoom(item.name)));
+  }
+
+  function paintClosed() {
+    const s = now.roomsSheet, c = s?.closed;
+    if (!c) return;
+    const kind = closedRooms.state, plan = closedRooms.plan;
+    s.plan.box.hidden = mg.mode !== 'list' || !plan;
+    s.plan.body.hidden = !plan || !closedRooms.planOpen;
+    setAttr(s.plan.toggle, 'aria-expanded', String(!s.plan.body.hidden));
+    setText(s.plan.label, plan ? t('작업 계획 · ', 'Work plan · ') + dayTime.format(plan.at) : '');
+    setText(s.plan.text, plan?.text || '');
+    const rooms = stillClosed(), n = rooms.length;
+    const ready = kind === 'ready';
+    c.box.hidden = mg.mode !== 'list' || (ready && !n) || kind === 'idle';
+    c.toggle.hidden = !ready || !n;
+    const open = ready && n > 0 && closedRooms.open;
+    setText(c.label, t('닫은 방 ' + n + '개', n + (n === 1 ? ' closed room' : ' closed rooms')));
+    setAttr(c.toggle, 'aria-expanded', String(open));
+    let line = '';
+    if (kind === 'loading') line = t('닫은 방을 확인하는 중…', 'Checking closed rooms…');
+    else if (kind === 'error') line = closedRooms.error;
+    setText(c.state, line);
+    c.stateRow.hidden = !line;
+    c.stateRow.dataset.kind = kind;
+    c.retry.hidden = kind !== 'error';
+    c.list.hidden = !open;
+    sync(c.list, open ? rooms : [], makeClosedRow, updateClosedRow);
+  }
+
+  // Once per sheet opening (again only on the owner's retry or after a change); never on a timer.
+  async function loadClosed(again = false) {
+    if (!now.ctx || !now.roomsAt || !now.roomsSheet) return;
+    if (!again && closedRooms.state !== 'idle') return;
+    const mine = now.ctx, at = now.roomsAt;
+    closedRooms.state = 'loading';
+    closedRooms.error = '';
+    paintClosed();
+    try {
+      const data = await reads.ask(off => mine.request('rooms?state=closed&hostId=' + encodeURIComponent(at.host.id) + '&projectId=' + encodeURIComponent(at.project.id), null, off));
+      if (!data) return;
+      if (data?.ok !== true || !Array.isArray(data.rooms)) throw new Error('Invalid closed rooms');
+      const seen = new Set();
+      closedRooms.rooms = data.rooms
+        .filter(r => r && typeof r.job === 'string' && r.job && r.hostId === at.host.id && r.projectId === at.project.id &&
+          roomNameOf(r.roomName) && r.closedAt != null && !seen.has(r.job) && seen.add(r.job))
+        .slice(0, 200)
+        .map(r => ({ key: r.job, job: r.job, name: roomNameOf(r.roomName), closedAt: whenOf(r.closedAt) }))
+        .sort((a, b) => (b.closedAt - a.closedAt) || collator.compare(a.name, b.name));
+      closedRooms.state = 'ready';
+      closedRooms.plan = typeof data.plan?.text === 'string' && whenOf(data.plan.at) ? { text: data.plan.text, at: whenOf(data.plan.at) } : null;
+    } catch (err) {
+      if (err?.status === 401) return expiredInSheet(mine);
+      closedRooms.state = 'error';
+      closedRooms.error = err?.status === 403 ? manageProblem(err, 'inspect')
+        : explain(err, t('닫은 방 목록을 불러오지 못했습니다.', 'Could not load the closed rooms.'));
+    }
+    if (now.roomsSheet?.dialog.open) paintRooms();
+  }
+
+  function addClosed(job, name) {
+    if (closedRooms.state === 'ready') {
+      closedRooms.rooms = [{ key: job, job, name, closedAt: Date.now() }, ...closedRooms.rooms.filter(r => r.job !== job)];
+    } else loadClosed(true);
+  }
+  // Deleted or open again. An answer from before that would bring it back.
+  function dropClosed(job) {
+    closedRooms.rooms = closedRooms.rooms.filter(r => r.job !== job);
+    reads.changed();
+  }
+  function clearClosed() {
+    reads.drop();
+    Object.assign(closedRooms, { state: 'idle', rooms: [], open: false, error: '', plan: null, planOpen: false });
+  }
+
+  return { stillClosed, build: buildClosed, buildPlan, paint: paintClosed, loadClosed, addClosed, dropClosed, clear: clearClosed };
+}

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f1f4f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f141b" media="(prefers-color-scheme: dark)">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<title data-en="This PC settings · Madang">이 PC 설정 · 마당</title>
+<script src="/start.js"></script>
+<link rel="stylesheet" href="/setup.css">
+<script defer src="/language.js"></script>
+<script defer src="/errors.js"></script>
+<script defer src="/local.js"></script>
+<script type="module" src="/shell.js"></script>
+</head>
+<body>
+<a class="skip" href="#main" data-en="Skip to content">본문으로 건너뛰기</a>
+
+<div id="working" role="status" aria-live="polite" hidden><span class="spin" aria-hidden="true"></span><span id="working-text"></span></div>
+
+<!-- first paint while status loads -->
+<section id="boot" class="center" aria-label="불러오는 중" data-en-aria-label="Loading">
+  <svg class="mark" viewBox="0 0 32 32" width="44" height="44" aria-hidden="true" focusable="false"><path d="M5 13V5h9M18 5h9v8M27 19v8h-9M14 27H5v-8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="3" fill="currentColor"/></svg>
+  <p class="boot-text"><span class="spin" aria-hidden="true"></span><span data-en="Loading This PC settings…">이 PC 설정을 불러오는 중…</span></p>
+</section>
+
+<section id="fatal" class="center" aria-labelledby="fatal-title" hidden>
+  <div class="fatal-inner">
+    <svg class="mark" viewBox="0 0 32 32" width="44" height="44" aria-hidden="true" focusable="false"><path d="M5 13V5h9M18 5h9v8M27 19v8h-9M14 27H5v-8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="3" fill="currentColor"/></svg>
+    <h1 id="fatal-title" data-en="Could not open This PC settings">이 PC 설정을 열지 못했습니다</h1>
+    <p id="fatal-msg" class="lede"></p>
+    <button type="button" id="fatal-retry" class="primary" data-en="Try again">다시 시도</button>
+  </div>
+</section>
+
+<!-- after Stop or Restart: the Host is gone or coming back in a new tab -->
+<section id="halted" class="center" aria-labelledby="halted-title" hidden>
+  <div class="fatal-inner">
+    <svg class="mark" viewBox="0 0 32 32" width="44" height="44" aria-hidden="true" focusable="false"><path d="M5 13V5h9M18 5h9v8M27 19v8h-9M14 27H5v-8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="3" fill="currentColor"/></svg>
+    <h1 id="halted-title" tabindex="-1"></h1>
+    <p id="halted-msg" class="lede" role="status"></p>
+  </div>
+</section>
+
+<!-- No access in this tab: opened directly, expired, or Madang restarted. A full page when nothing
+     has loaded; a banner over the wizard or settings otherwise, so what is on screen stays.
+     shell.js fills the words and points #auth-open at madang://settings/<section>. -->
+<section id="auth" class="auth" aria-labelledby="auth-title" hidden>
+  <div class="auth-inner">
+    <svg class="mark auth-mark" viewBox="0 0 32 32" width="44" height="44" aria-hidden="true" focusable="false"><path d="M5 13V5h9M18 5h9v8M27 19v8h-9M14 27H5v-8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="3" fill="currentColor"/></svg>
+    <svg class="ic auth-ic" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+    <div class="auth-text">
+      <h2 id="auth-title" tabindex="-1"></h2>
+      <p id="auth-msg"></p>
+      <p id="auth-keep" hidden></p>
+    </div>
+    <div class="auth-actions">
+      <a id="auth-open" class="auth-open" href="madang://settings/home"></a>
+      <button type="button" id="auth-retry" class="quiet"></button>
+    </div>
+    <p id="auth-hint" class="hint"></p>
+    <p id="auth-status" class="hint" role="status" aria-live="polite"></p>
+  </div>
+  <span id="auth-live" class="sr" role="alert"></span>
+</section>
+
+<!-- first-run wizard -->
+<section id="wizard" aria-label="마당 PC 처음 설정" data-en-aria-label="Set up Madang on this PC" hidden>
+  <header class="bar">
+    <svg class="mark" viewBox="0 0 32 32" width="26" height="26" aria-hidden="true" focusable="false"><path d="M5 13V5h9M18 5h9v8M27 19v8h-9M14 27H5v-8" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="3.2" fill="currentColor"/></svg>
+    <span class="screen-chip"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span data-en="This PC settings">이 PC 설정</span></span>
+    <span id="wiz-heading" class="bar-title" data-en="First-time setup">처음 설정</span>
+    <div data-language-picker></div>
+    <span id="wiz-count" class="bar-meta"></span>
+    <button type="button" id="wiz-cancel" class="quiet" hidden data-en="Cancel move">옮기기 그만두기</button>
+    <button type="button" id="wiz-stop" class="quiet" hidden data-en="Stop Madang">마당 중지</button>
+  </header>
+  <div class="wiz">
+    <nav class="rail" aria-label="설정 단계" data-en-aria-label="Setup steps">
+      <div class="rail-progress" aria-hidden="true"><span id="wiz-bar"></span></div>
+      <ol id="wiz-steps"></ol>
+    </nav>
+    <form id="wiz-form" class="panel" novalidate>
+      <main id="main" class="panel-main">
+        <h1 id="wiz-title" tabindex="-1"></h1>
+        <p id="wiz-lede" class="lede"></p>
+        <div id="wiz-body" class="panel-body"></div>
+        <p id="wiz-msg" class="form-msg" role="alert"></p>
+      </main>
+      <footer id="wiz-foot" class="panel-foot">
+        <button type="button" id="wiz-back" class="quiet"><svg class="ic" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M15 6l-6 6 6 6"/></svg><span data-en="Back">이전</span></button>
+        <button type="submit" id="wiz-next" class="primary" data-en="Next">다음</button>
+      </footer>
+    </form>
+  </div>
+</section>
+
+<!-- management of a configured host -->
+<section id="manage" aria-label="이 PC 설정" data-en-aria-label="This PC settings" hidden>
+  <header class="bar">
+    <svg class="mark" viewBox="0 0 32 32" width="26" height="26" aria-hidden="true" focusable="false"><path d="M5 13V5h9M18 5h9v8M27 19v8h-9M14 27H5v-8" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="3.2" fill="currentColor"/></svg>
+    <span class="screen-chip" id="m-screen"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span data-en="This PC settings">이 PC 설정</span></span>
+    <span class="bar-id">
+      <span id="m-name" class="bar-title"></span>
+      <span class="bar-kicker" data-en="Opens only on this PC">이 PC에서만 열림</span>
+    </span>
+    <!-- Always has room for the longer of its two states, so that nothing moves when it changes. -->
+    <span class="one-of"><span id="m-online" class="pill" data-online></span><span class="pill away" data-en="Not connected">연결 안 됨</span></span>
+    <div data-language-picker></div>
+    <button type="button" id="m-ilson" class="quiet" data-en-aria-label="Go to Ilson in a new window" aria-label="일손으로 이동 (새 창)" title="일손 관리 화면을 엽니다" data-en-title="Open Ilson Manager" hidden><span data-en="Go to Ilson">일손으로 이동</span><svg class="ic" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></button>
+    <button type="button" id="m-console" class="quiet" aria-label="작업 콘솔 열기 (브라우저 새 탭)" data-en-aria-label="Open the work console in a new tab" data-en-title="Open the work console in your browser" title="브라우저에서 작업 콘솔을 엽니다"><span data-en="Work console">작업 콘솔</span><svg class="ic" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></button>
+  </header>
+  <div class="mg">
+    <nav class="tabs-wrap" aria-label="이 PC 설정 메뉴" data-en-aria-label="This PC settings menu">
+      <div id="m-tabs" role="tablist" aria-orientation="vertical"></div>
+    </nav>
+    <div id="m-panel" class="panel" role="tabpanel" tabindex="-1">
+      <main class="panel-main" id="main-m">
+        <h1 id="m-title" tabindex="-1"></h1>
+        <p id="m-lede" class="lede"></p>
+        <div id="m-body" class="panel-body"></div>
+        <p id="m-msg" class="form-msg" role="alert"></p>
+      </main>
+    </div>
+  </div>
+  <div id="savebar" class="savebar" role="region" aria-label="저장하지 않은 변경 사항" data-en-aria-label="Unsaved changes" hidden>
+    <p id="savebar-text" aria-live="polite" data-en="You have unsaved changes">저장하지 않은 변경 사항이 있습니다</p>
+    <button type="button" id="m-revert" class="quiet" data-en="Revert">되돌리기</button>
+    <button type="button" id="m-save" class="primary"><span id="m-save-text" data-en="Save">저장</span> <kbd class="hide-sm">Ctrl S</kbd></button>
+  </div>
+</section>
+
+<dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+  <form method="dialog" class="sheet">
+    <header class="sheet-head"><h2 id="confirm-title"></h2></header>
+    <div class="sheet-body"><p id="confirm-body"></p></div>
+    <footer class="sheet-foot">
+      <button type="submit" value="cancel" id="confirm-cancel" class="quiet" data-en="Cancel">취소</button>
+      <button type="submit" value="ok" id="confirm-ok" class="primary" data-en="OK">확인</button>
+    </footer>
+  </form>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<noscript><p class="noscript">이 PC 설정 화면은 JavaScript가 필요합니다. This PC settings need JavaScript.</p></noscript>
+</body>
+</html>

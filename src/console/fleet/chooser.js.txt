@@ -1,0 +1,252 @@
+// The project chooser: search, filter by PC, empty states and moving with the keys.
+function createChooser({ dom, words, pcs, roomlist, now, paintOpenRooms, makeHost, updateHost }) {
+  const { EN, t, $, create, setText, setAttr, button, sync, fold, finePointer, openDialog, phone } = dom;
+  const { isWorkspace, projectCount } = words;
+  const { hostOf, load, reload } = pcs;
+  const { openList } = roomlist;
+  const emptyRetry = $('empty-retry'), emptyClear = $('empty-clear'), emptyPair = $('empty-pair'),
+    emptyReopen = $('empty-reopen'), emptyReopenPC = $('empty-reopen-pc');
+
+  let view = false, hostPick = '';
+
+  const appEl = $('app'), chooser = $('projects'), filter = $('project-filter'), chips = $('host-filter');
+  const hostList = $('host-list'), count = $('projects-count'), toggleBtn = $('projects-toggle');
+  const empty = $('projects-empty'), emptyTitle = $('empty-title'), emptyText = $('empty-text');
+  // No PC yet: the owner most likely just created this server and continues in the tab they started from.
+  const emptyFirst = $('empty-first'), emptyMore = $('empty-more');
+  const closeBtn = $('projects-close'), lede = $('projects-lede');
+
+  function makeChip() {
+    const b = button('host-chip');
+    b.append(create('span', 'live'), create('span'));
+    b.firstChild.setAttribute('aria-hidden', 'true');
+    b.addEventListener('click', () => {
+      hostPick = b.dataset.key === '*' ? '' : b.dataset.key;
+      paintChooser();
+    });
+    return b;
+  }
+  function updateChip(b, item) {
+    b.dataset.online = item.online === undefined ? '' : String(item.online);
+    b.firstChild.hidden = item.online === undefined;
+    setText(b.children[1], item.name);
+    setAttr(b, 'aria-pressed', String((item.key === '*' ? '' : item.key) === hostPick));
+    setAttr(b, 'aria-label', item.name + (item.online === undefined ? '' : item.online ? t(' · 온라인', ' · online') : t(' · 오프라인', ' · offline')));
+  }
+
+  function setEmpty(kind, q) {
+    empty.hidden = !kind;
+    if (!kind) return;
+    empty.dataset.kind = kind;
+    const copy = {
+      loading: [t('PC 목록을 불러오는 중', 'Loading PCs'), t('잠시만 기다리세요…', 'One moment…')],
+      error: [t('PC 목록을 불러오지 못했습니다', 'Could not load the PC list'), t('연결을 확인하고 다시 시도하세요. 열린 방은 그대로 쓸 수 있습니다.', 'Check the connection and try again. Open rooms still work.')],
+      none: [t('아직 등록된 PC가 없습니다', 'No PC registered yet'),
+        t('이 PC 설정에서 서버를 만들었다면 아래 단계로 마무리하세요.', 'If you created this server in This PC settings, finish with the steps below.')],
+      nomatch: [t('찾는 프로젝트가 없습니다', 'No matching project'), t('‘' + q + '’에 맞는 프로젝트나 PC가 없습니다.', 'Nothing matches ‘' + q + '’.')]
+    }[kind];
+    setText(emptyTitle, copy[0]);
+    setText(emptyText, copy[1]);
+    const none = kind === 'none';
+    emptyFirst.hidden = !none;
+    emptyReopen.hidden = !none || phone();
+    emptyReopenPC.hidden = !none || !phone();
+    emptyRetry.hidden = kind !== 'error';
+    emptyClear.hidden = kind !== 'nomatch';
+    // With no PC at all, approving a code is only for a different PC: it waits under 'Adding a different PC'.
+    emptyPair.hidden = kind !== 'nomatch';
+    setAttr(empty, 'aria-busy', kind === 'loading' ? 'true' : null);
+  }
+
+  function paintChooser() {
+    if (!chooser) return;
+    if (hostPick && now.state === 'ready' && !hostOf(hostPick)) hostPick = '';
+    const rooms = !!now.ctx?.hasRooms();
+    closeBtn.hidden = !rooms;
+    // The empty state already explains how to add a PC.
+    setText(lede, rooms || now.hosts.length ? t('방은 에이전트와 일하는 대화이고, 프로젝트는 그 일을 하는 PC 폴더입니다.',
+      'A room is a conversation with your agents. A project is the PC folder they work in.') : '');
+    if (!view) return;
+    const q = fold(filter.value);
+    const ready = now.state === 'ready';
+    const chipItems = ready && now.hosts.length > 1
+      ? [{ key: '*', name: t('모든 PC', 'All PCs') }, ...now.hosts.map(h => ({ key: h.id, name: h.title, online: h.online }))]
+      : [];
+    sync(chips, chipItems, makeChip, updateChip);
+    chips.hidden = !chipItems.length;
+    const shownHosts = ready ? now.hosts.filter(h => !hostPick || h.id === hostPick) : [];
+    let shown = 0;
+    sync(hostList, shownHosts, makeHost, (node, h) => { shown += updateHost(node, h, q); });
+    const total = shownHosts.reduce((n, h) => n + h.projects.filter(x => !isWorkspace(x.id)).length, 0);
+    const roomsShown = paintOpenRooms(q);
+    // The folder-free card and closed list can match even with no matching project.
+    const anyShown = roomsShown > 0 || [...hostList.children].some(node => !node.hidden);
+    let kind = '';
+    if (!ready) kind = now.state === 'idle' ? 'loading' : now.state;
+    else if (!now.hosts.length) kind = 'none';
+    else if (q && !anyShown) kind = 'nomatch';
+    setEmpty(kind, filter.value.trim());
+    filter.disabled = !openList.size && (!ready || !now.hosts.length);
+    // What was found is told only of projects; where only something else matched, their number stays.
+    const found = q && (shown > 0 || !anyShown);
+    let summary = '';
+    if (ready && now.hosts.length) {
+      const online = now.hosts.filter(h => h.online).length;
+      summary = EN
+        ? (found ? shown + ' of ' + projectCount(total) + ' found' : projectCount(total)) +
+          ' · ' + online + ' of ' + now.hosts.length + (now.hosts.length === 1 ? ' PC' : ' PCs') + ' online' + (now.stale ? ' · could not load the latest list' : '')
+        : (found ? projectCount(total) + ' 중 ' + shown + '개 찾음' : projectCount(total)) +
+          ' · PC ' + now.hosts.length + '대 중 ' + online + '대 온라인' + (now.stale ? ' · 최신 목록을 불러오지 못함' : '');
+    }
+    setText(count, summary);
+  }
+
+  function show(auto = false) {
+    if (!now.ctx || !chooser) return;
+    const was = view;
+    view = true;
+    appEl.dataset.view = 'projects';
+    chooser.hidden = false;
+    setAttr(toggleBtn, 'aria-pressed', 'true');
+    paintChooser();
+    if (!was) {
+      window.scrollTo(0, 0);
+      if (!auto && finePointer() && !filter.disabled) filter.focus();
+      else if (!auto) chooser.focus({ preventScroll: true });
+    }
+    load();
+  }
+
+  function hide(focusBack = true) {
+    if (!view) return;
+    view = false;
+    delete appEl.dataset.view;
+    chooser.hidden = true;
+    setAttr(toggleBtn, 'aria-pressed', 'false');
+    if (focusBack && chooser.contains(document.activeElement)) toggleBtn.focus();
+  }
+
+  function showEveryPC() { hostPick = ''; }
+  function clearChooser() {
+    if (emptyMore) emptyMore.open = false;
+    showEveryPC();
+    if (filter) filter.value = '';
+    hide(false);
+    if (hostList) hostList.replaceChildren();
+  }
+
+  // After a change the card that opened the sheet may be gone; focus lands on what now stands for it.
+  function focusProject(hostId, projectId, mode) {
+    if (!view) return;
+    const section = Array.from(hostList.children).find(node => node.item?.id === hostId);
+    if (!section) return filter.disabled ? chooser.focus({ preventScroll: true }) : filter.focus();
+    const card = [...section.parts.free.children, ...section.parts.grid.children].find(cell => cell.item?.project.id === projectId);
+    const closedRow = Array.from(section.parts.closed.items.children).find(li => li.item?.project.id === projectId);
+    const target = mode === 'close' ? closedRow?.parts.reopen || section.parts.closed.toggle
+      : mode === 'delete' ? section.parts.browse
+        : card?.parts.manage || closedRow?.parts.manage || card?.parts.b;
+    if (target && !target.hidden && !target.closest('[hidden]')) target.focus({ preventScroll: false });
+    else section.parts.browse.focus();
+  }
+
+  // What can be opened now, open rooms before projects: the keys go through both as one list.
+  const PLACE = '.open-room-go, .project';
+  function places() {
+    return Array.from(chooser.querySelectorAll(PLACE)).filter(b => b.offsetParent !== null && !b.disabled);
+  }
+  // Arrow keys move by position, Home/End jump to the ends.
+  function moveFocus(from, key) {
+    const all = places();
+    const at = all.indexOf(from);
+    if (at < 0 || !all.length) return;
+    let to = null;
+    if (key === 'Home') to = all[0];
+    else if (key === 'End') to = all[all.length - 1];
+    else if (key === 'ArrowRight') to = all[at + 1];
+    else if (key === 'ArrowLeft') to = all[at - 1];
+    else {
+      const here = from.getBoundingClientRect();
+      const down = key === 'ArrowDown';
+      let best = null, bestScore = Infinity;
+      for (const b of all) {
+        if (b === from) continue;
+        const r = b.getBoundingClientRect();
+        const dy = down ? r.top - here.top : here.top - r.top;
+        if (dy <= 4) continue;
+        const score = dy * 4 + Math.abs(r.left - here.left);
+        if (score < bestScore) { best = b; bestScore = score; }
+      }
+      to = best;
+      if (!to && !down) to = filter.disabled ? null : filter;
+    }
+    if (to) {
+      to.focus();
+      to.scrollIntoView?.({ block: 'nearest' });
+    }
+  }
+
+  if (chooser) {
+    filter.addEventListener('input', paintChooser);
+    filter.addEventListener('keydown', event => {
+      if (event.isComposing) return;
+      if (event.key === 'ArrowDown') {
+        const first = places()[0];
+        if (first) {
+          event.preventDefault();
+          first.focus();
+        }
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        const all = places();
+        if (all.length === 1) all[0].click();
+        else all[0]?.focus();
+      } else if (event.key === 'Escape' && filter.value) {
+        event.preventDefault();
+        event.stopPropagation();
+        filter.value = '';
+        paintChooser();
+      }
+    });
+    chooser.addEventListener('keydown', event => {
+      const from = event.target.closest?.(PLACE);
+      if (!from || !['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      moveFocus(from, event.key);
+    });
+    closeBtn.addEventListener('click', () => hide());
+    emptyRetry.addEventListener('click', reload);
+    emptyClear.addEventListener('click', () => {
+      filter.value = '';
+      paintChooser();
+      filter.focus();
+    });
+    toggleBtn.addEventListener('click', () => {
+      if (!now.ctx) return;
+      if (view && now.ctx.hasRooms()) hide();
+      else show();
+    });
+    document.addEventListener('keydown', event => {
+      if (!now.ctx || appEl.hidden || openDialog() || event.defaultPrevented) return;
+      const typing = event.target.closest?.('input, textarea, select, [contenteditable="true"]');
+      if (view && event.key === '/' && !typing && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (filter.disabled) return;
+        event.preventDefault();
+        filter.focus();
+        filter.select();
+      } else if (view && event.key === 'Escape' && now.ctx.hasRooms()) {
+        event.preventDefault();
+        hide();
+      } else if (!typing && event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyP') {
+        // Alt+P opens the chooser from anywhere in the app.
+        event.preventDefault();
+        if (view && now.ctx.hasRooms()) hide();
+        else show();
+      }
+    });
+  }
+
+  return {
+    get view() { return view; }, get hostPick() { return hostPick; }, paint: paintChooser, show, hide, showEveryPC,
+    clear: clearChooser, focusProject
+  };
+}

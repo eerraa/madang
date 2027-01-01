@@ -1,0 +1,411 @@
+// The text box and sending: what goes out, one request at a time, and the retry of one whose outcome is not known.
+function createCompose({
+  dom, words, notice, http, access, record, people, drafts, now, fleet, hold, release, stale, putRequestAway, planMessage, effective,
+  controls, lightUp, dotSays, dotReady, dropUnusable, paintTargets, suggestDot, asIs, dotScopeOf, scopeReady, foldScope, checkScope, openTask, refresh, paintFiles,
+  withFiles, signedOut
+}) {
+  const { $, t, serverText, codeText, setText, preview, whenBack, phone } = dom;
+  const { deviceText, labels, REQUESTS, expired, dotRefusal, unreadableText } = words;
+  const { tell, confirmAction } = notice;
+  const { Rejection, request } = http;
+  const { viewOnly, givesMore } = access;
+  const { find, can, targetOf, SCOPE_PREFIX, ownerText, requestOf } = record;
+  const { who, infoOf, stops, actionLabel, textOf, workerOf, nameOf, firstOf } = people;
+  const { mode, textKey, remember, restore, dotActive, adding } = drafts;
+  const body = $('body'), op = $('op'), cancel = $('cancel'), submit = $('submit'), note = $('compose-note'), noteText = note.textContent;
+
+  // What fleet.js needs to show and validate the per-target model and effort choices.
+  function context(locked = now.busy || !!pending) {
+    const link = now.draft.link;
+    const plan = effective();
+    return {
+      room: now.room, mode: plan.op, selected: [...now.draft.selected], link,
+      message: planMessage(plan), locked: locked || !now.fresh, dot: dotActive()
+    };
+  }
+
+  function updateSubmit() {
+    if (!pending && dotActive()) {
+      submit.disabled = now.busy || viewOnly() || !now.fresh || !body.value.trim() || !dotReady() || !scopeReady();
+      return;
+    }
+    const plan = effective();
+    const invalid = plan.id !== undefined && !can(planMessage(plan), plan.op);
+    submit.disabled = now.busy || viewOnly() || (!pending && (!now.fresh || invalid || !body.value.trim() ||
+      (mode() === 'send' && !now.draft.selected.size) || !!fleet.problem(context())));
+  }
+
+  // The text box, its buttons and the line above them that says where the text goes.
+  function paintCompose(locked) {
+    const linked = now.draft.link;
+    const plan = effective();
+    const action = plan.op;
+    const message = planMessage(plan);
+    const valid = plan.id === undefined || can(message, action);
+    // Recipients stay editable while a session choice is shown; changing them re-decides it.
+    const sending = now.draft.mode === 'send' && !linked;
+    const selected = [...now.draft.selected];
+    const readOnly = viewOnly();
+    $('compose').dataset.access = readOnly ? 'view' : '';
+    op.disabled = locked || !now.job || !!linked || readOnly;
+    body.readOnly = locked || !now.job || readOnly;
+    cancel.hidden = !linked && !pending;
+    cancel.disabled = now.busy;
+    setText(cancel, pending ? t('재시도 중단', 'Stop retrying') : t('답장 연결 풀기', 'Unlink reply'));
+    paintFiles(locked);
+    updateSubmit();
+    const dotPending = pending?.kind === 'dot' ? pending : null;
+    const chosen = dotActive() ? now.draft.dot : null;
+    setText(submit, dotPending ? (now.busy ? (dotPending.op === 'spawn' ? t('소환 중…', 'Spawning…') : t('보내는 중…', 'Sending…'))
+      : t('같은 요청 다시 보내기', 'Retry same request')) :
+      now.busy && pending ? t('전송 중…', 'Sending…') : pending ? t('같은 요청 다시 보내기', 'Retry same request') :
+      chosen?.lead ? t('리드에게 맡기기', 'Send to the lead') :
+      chosen?.kind === 'spawn' ? t('새 작업자 소환하고 보내기', 'Spawn worker and send') :
+      chosen?.kind === 'worker' ? t(nameOf(chosen.id) + '에게 보내기', 'Send to ' + nameOf(chosen.id)) :
+      chosen?.kind === 'add' ? t('덧붙이기', 'Add to the task') :
+      action === 'answer' ? t('답변 보내기', 'Send answer') : action === 'resume' ? labels.get('send') :
+      action === 'fork' ? t('분기해 보내기', 'Send as branch') : labels.get(action));
+    const none = now.room?.targets.every(x => x.disabled);
+    let info = sending ? (selected.map(who).join(' · ') || (none && now.room.targets.some(x => x.barred) ? window.madangPermission.barred(now.room.permission)
+      : none && now.room.targets.some(x => x.unreadable) ? unreadableText()
+      : none && now.room.targets.some(x => x.notReady) ? t('고를 수 있는 에이전트가 없습니다. 이 PC 설정 → 이 PC 에이전트에서 설치와 로그인을 확인하세요.', 'No agent is ready. Check that one is installed and signed in under This PC settings → This PC agents.')
+      : t('받는 대상을 고르세요', 'Choose recipients')))
+      : t('방 전체에 보이는 메모 · 아무도 작업을 시작하지 않음', 'Note for the whole room · starts no work');
+    if (!now.room && (now.job || !now.listed)) info = t('방을 불러오는 중…', 'Loading the room…');
+    else if (!now.job) info = t('방을 고르세요', 'Choose a room');
+    if (readOnly) info = t('‘기록만 보기’ 기기 · 보낼 수 없음', '‘View only’ device · cannot send');
+    // Continue or branch: the session bar right below names the choice and the conversation, so only recipients show here.
+    if (!linked && plan.id !== undefined && now.room && !valid) info += t(' · 더는 처리할 수 없음', ' · no longer possible');
+    if (linked) {
+      info = labels.get(action) + ' · #' + linked.id;
+      if (message) info += ' · ' + who(message.from) + ' │ ' + preview(textOf(message.body), 60);
+      if (now.room && !valid) info += t(' · 더는 처리할 수 없음 · 답장 연결을 푸세요', ' · no longer possible · unlink the reply');
+    }
+    // The rows above name a Dot choice.
+    if (chosen && !readOnly) info = '';
+    if (dotPending) {
+      const { op: sent, dot, worker } = dotPending.payload;
+      info = [fleet.label(dotPending.job), sent === 'spawn' ? t('새 작업자 소환 · ', 'Spawn worker · ') + dot
+        : (sent === 'add' ? t('하던 일에 덧붙이기 · ', 'Add to a task · ') : t('Dot 작업자 · ', 'Dot worker · ')) + nameOf(firstOf(worker))].join(' · ');
+      if (!now.busy) info += t(' · 처리 여부 미확인', ' · outcome not confirmed');
+    } else if (pending) {
+      info = fleet.label(pending.job) + ' · ' + labels.get(pending.op) +
+        (pending.relatedId ? ' · #' + pending.relatedId : '') +
+        (pending.targetIds.length ? ' · ' + pending.targetIds.map(who).join(' · ') : '');
+      if (!now.busy) info += t(' · 처리 여부 미확인', ' · outcome not confirmed');
+    }
+    setText($('relation'), info);
+    setText(note, [noteText, held(chosen, linked ? [message?.from, message?.to] : sending ? selected : [])].filter(Boolean).join(' · '));
+  }
+  // What holds the agents of the PC that the text goes to, or that a Dot lead may ask. A Dot itself is held in Ilson, and a task it only reads for is said above.
+  function held(dot, ids) {
+    const value = now.room?.permission, { name, device } = window.madangPermission, pc = id => infoOf(targetOf(id)).kind === 'pc';
+    return ids.some(pc) ? device(value) || t('PC 권한: ', 'PC permission: ') + name(value)
+      : dot?.lead && givesMore() && dot.helpers?.some(pc) ? t('PC 에이전트 권한: ', 'PC agents’ permission: ') + name(value) : '';
+  }
+  function paintProblem(locked) {
+    const readOnly = viewOnly(), c = context(locked);
+    fleet.compose(c);
+    setText($('compose-problem'), !readOnly && !pending && now.fresh && fleet.problem(c) || '');
+    $('compose-lead').hidden = !now.room?.led || readOnly || effective().op !== 'send' || adding() || !!pending;
+  }
+  // The question the text in the box still has to answer.
+  function paintAgain() {
+    const r = now.draft.again && !now.draft.link && !pending ? requestOf(now.draft.again) : null, asked = now.draft.link?.op === 'answer' ? find(now.draft.link.id)?.body : '';
+    const text = typeof asked === 'string' && asked || (r?.state === 'question' && typeof r.question === 'string' ? r.question : '');
+    const node = $('compose-asked');
+    node.hidden = !text;
+    setText(node, text ? t('질문: ', 'Question: ') + text : '');
+  }
+
+  // A Dot worker still waits for the answer to this, though this device may not give it.
+  const openQuestion = id => now.room?.participants?.dotWorkers?.some(w => w?.attentionMessageId === id && !w.answerId);
+  function act(id, action) {
+    if (action === 'open') return openTask(id);
+    if (now.busy || pending) return;
+    if (viewOnly()) {
+      tell(deviceText('device_access') || t('이 기기는 보기 전용입니다.', 'This device is view only.'));
+      return;
+    }
+    const message = find(id);
+    if (!now.fresh || !can(message, action)) {
+      tell(targetOf(action === 'answer' ? message?.from : message?.to)?.barred ? window.madangPermission.barred(now.room.permission)
+        : action === 'answer' && window.madangAccess === 'work' && openQuestion(id)
+          ? t('수정이나 실행까지 하는 Dot의 질문입니다. ‘작업 지시와 승인’ 기기에서 답하세요.', 'This Dot may edit or run. Answer it on a device with ‘Assign and approve’.')
+        : t('이미 처리됐거나 변경된 항목입니다. 최신 기록을 확인하세요.', 'This item was already handled or has changed. Check the latest messages.'));
+      return;
+    }
+    if (action === 'answer' || action === 'replace' || action === 'resume' || action === 'fork') {
+      fleet.hide(false);
+      remember();
+      now.draft.link = { op: action, id };
+      restore(action === 'replace' ? message.body : '');
+      controls();
+      tell(t('#' + id + ' · ' + (action === 'resume' ? '같은 세션에서 이어서 쓰세요'
+        : action === 'fork' ? '분기한 새 세션에서 할 일을 쓰세요'
+        : action === 'answer' ? '답변을 쓰세요' : '새 지시를 쓰세요'),
+        '#' + id + ' · ' + (action === 'resume' ? 'write what to continue in the same session'
+        : action === 'fork' ? 'write what the branched session should do'
+        : action === 'answer' ? 'write your answer' : 'write the new instruction')));
+      body.focus();
+      return;
+    }
+    if (action !== 'withdraw' && action !== 'accept') return;
+    const stopping = action === 'withdraw' && stops(message);
+    const where = fleet.label(now.job) + ' · #' + id + ' · ' + who(message.from) + ' → ' + who(message.to);
+    const room0 = now.job;
+    const name = actionLabel(message, action);
+    confirmAction({
+      title: action === 'accept' ? t('이 결과를 수락할까요?', 'Accept this result?')
+        : stopping ? t('작업을 멈추고 지시를 철회할까요?', 'Stop the work and withdraw this instruction?')
+        : t('이 지시를 철회할까요?', 'Withdraw this instruction?'),
+      where, quote: preview(ownerText(message)),
+      text: action === 'accept'
+        ? t('수락은 결과를 받아들였다는 내 판단만 기록합니다. 이 콘솔은 결과를 검사하지 않습니다.',
+          'Accepting records only your own decision. This console does not check the result.')
+        : stopping ? t(who(message.to) + '에서 진행 중인 작업을 안전한 지점에서 멈추고 이 지시를 철회합니다.',
+          'This stops the work running on ' + who(message.to) + ' at a safe point and withdraws this instruction.')
+        : t('이 지시를 철회합니다. 받는 대상은 더 이상 이 지시를 처리하지 않습니다.', 'This withdraws the instruction; the recipient stops handling it.'),
+      ok: name, danger: action === 'withdraw'
+    }).then(yes => {
+      if (!yes) return;
+      // The room or the message may have changed while the dialog was open.
+      if (now.job !== room0 || !now.fresh || !can(find(id), action)) {
+        tell(t('이미 처리됐거나 변경된 항목입니다. 최신 기록을 확인하세요.', 'This item was already handled or has changed. Check the latest messages.'));
+        return;
+      }
+      start(action, '', id);
+    });
+  }
+
+  // The request on its way, or one nobody knows the outcome of: kept whole, so that sending again repeats exactly it.
+  let pending = null, pendingStop = false;
+  function dropPending() { pending = null; }
+  function start(action, text, relatedId) {
+    if (!now.fresh || !now.room || now.busy || pending || viewOnly()) return;
+    if (!window.crypto?.randomUUID) {
+      tell(t('안전한 요청 번호를 만들 수 없습니다. 보안 연결과 브라우저를 확인하세요.',
+        'Cannot create a secure request ID. Check the secure connection and the browser.'));
+      return;
+    }
+    const selections = action === 'send' || action === 'replace' ? fleet.selections(context()) : [];
+    pending = {
+      requestId: crypto.randomUUID(), job: now.job, op: action, body: text,
+      targetIds: action === 'send' ? [...now.draft.selected] : [],
+      expectedRevision: now.room.revision, permission: now.room.permission
+    };
+    if (relatedId !== undefined) pending.relatedId = relatedId;
+    // Part of the request itself, so a retry repeats exactly the same choice.
+    if (selections.length) pending.selections = selections;
+    pendingStop = action === 'withdraw' && stops(find(relatedId));
+    post();
+  }
+
+  // The pressed button is off while its request is on the way. 'Send' stays off when nothing is written any more: then the box takes the
+  // focus, but not on a phone, whose keyboard would open.
+  function backLater() {
+    const back = whenBack(), sent = document.activeElement === submit;
+    return () => back(sent && submit.disabled && !phone ? body : undefined);
+  }
+  async function post() {
+    if (now.busy || !pending) return;
+    if (pending.kind === 'dot') return postDot();
+    const back = backLater();
+    hold();
+    tell(t('요청을 보내고 있습니다…', 'Sending the request…'));
+    try {
+      const result = await request('actions', pending);
+      if (result?.ok !== true) throw new Error('Missing confirmation');
+      const action = pending.op;
+      pending = null;
+      stale();
+      if (action === 'send' && now.draft.again) putRequestAway(now.draft.again);
+      if (action === 'send' || action === 'note') now.draft.again = '';
+      if (action !== 'accept' && action !== 'withdraw') {
+        now.draft.texts.delete(textKey());
+        now.draft.attached.delete(textKey());
+        now.draft.link = null;
+        // Decided again from the next snapshot; the conversation just sent is still running there.
+        now.draft.session = null;
+        restore();
+        suggestDot();
+      }
+      tell(action === 'send' ? t('지시를 보냈습니다.', 'Instruction sent.') :
+        action === 'note' ? t('메모를 남겼습니다.', 'Note saved.') :
+        action === 'resume' ? t('보냈습니다 · 같은 세션에서 이어감', 'Sent · continues in the same session') :
+        action === 'fork' ? t('보냈습니다 · 분기한 새 세션', 'Sent · new branched session') :
+        action === 'withdraw' && pendingStop ? t('중지 요청 · PC가 안전한 지점에서 멈춥니다', 'Stop requested · the PC stops at a safe point') :
+        t(labels.get(action) + ' 완료', labels.get(action) + ' done'));
+    } catch (err) {
+      if (err.status === 401) return signedOut(expired);
+      // The browser lost its approval: deviceLost() has already closed the console.
+      if (!now.csrf) return;
+      if (err instanceof Rejection && err.status < 500 && err.status !== 408) {
+        pending = null;
+        stale();
+        tell(deviceText(err.code) || codeText(err.code) || (err.status === 409 ? t('기록이 변경됐습니다. 최신 내용을 확인한 뒤 다시 시도하세요.',
+          'The messages changed. Check the latest content and try again.') : serverText(err.message)));
+      } else {
+        // Preserve the entire original payload, including UUID and revision, until resolved.
+        tell(t('처리 여부를 확인하지 못했습니다. 같은 요청으로 다시 보내면 중복 접수를 피할 수 있습니다.',
+          'Could not confirm whether it went through. Sending the same request again avoids a duplicate.'));
+      }
+    } finally {
+      release();
+      if (now.csrf) refresh().then(back);
+    }
+  }
+
+  // ---------- Dot workers: spawn a new one or send to one (POST dot-worker) ----------
+
+  // The exact payload is kept until the outcome is known, so ‘Retry same request’ repeats the same request ID and content.
+  function startDot(written) {
+    const d = now.draft.dot;
+    const scope = dotScopeOf();
+    if (!now.fresh || !now.room || now.busy || pending || viewOnly() || !d || !dotReady(d) || !scopeReady()) return;
+    if (!window.crypto?.randomUUID) {
+      tell(t('안전한 요청 번호를 만들 수 없습니다. 보안 연결과 브라우저를 확인하세요.',
+        'Cannot create a secure request ID. Check the secure connection and the browser.'));
+      return;
+    }
+    const base = { job: now.job, request: crypto.randomUUID() };
+    if (asIs()) base.recheck = false;
+    const text = (scope && SCOPE_PREFIX + scope + '\n') + written;
+    const payload = d.kind === 'spawn'
+      ? { op: 'spawn', ...base, dot: d.dot, model: d.model, effort: d.effort, brief: text, ...(d.lead && { lead: { helpers: d.helpers } }) }
+      : { op: d.kind === 'add' ? 'add' : 'send', ...base, worker: d.id, ...(d.kind === 'add' && { expectedOpId: d.opId }), body: text };
+    pending = { kind: 'dot', job: now.job, op: payload.op, payload, targetIds: [] };
+    post();
+  }
+  async function postDot() {
+    const back = backLater();
+    hold();
+    let notice = '';
+    const spawning = pending.op === 'spawn', more = pending.op === 'add';
+    tell(spawning ? t('새 작업자를 소환하고 있습니다…', 'Spawning a new worker…') : more ? t('하던 일에 덧붙이고 있습니다…', 'Adding to the task…') : t('Dot 작업자에게 보내고 있습니다…', 'Sending to the Dot worker…'));
+    let done = false;
+    try {
+      const result = await request('dot-worker', pending.payload);
+      if (result?.ok !== true) throw new Error('Missing confirmation');
+      const w = result.worker;
+      const id = typeof w === 'string' ? w : typeof w?.id === 'string' ? w.id : pending.payload.worker || '';
+      const alias = (spawning && typeof w?.alias === 'string' && w.alias) || (id ? nameOf(firstOf(id)) : ''), dot = pending.payload.dot || workerOf(pending.payload.worker)?.dot;
+      pending = null;
+      stale();
+      now.draft.texts.delete(textKey());
+      now.draft.attached.delete(textKey());
+      now.draft.dot = null;
+      now.draft.scope = '';
+      now.draft.asIs = false;
+      foldScope();
+      now.draft.suggest = true;
+      if (now.draft.again) putRequestAway(now.draft.again);
+      now.draft.again = '';
+      restore();
+      // Not first with the new messages: until then the list would unfold, and the text box would move away and back.
+      suggestDot(false, dot);
+      if (id) lightUp(id);
+      done = true;
+      notice = dotSays([spawning ? t(alias + ' 소환을 맡겼습니다', 'Spawn of ' + alias + ' requested') : more ? t(alias + '의 일에 덧붙였습니다', 'Added to the task of ' + alias) : t(alias + '에게 보냈습니다', 'Sent to ' + alias),
+        result.describing ? REQUESTS.get('describing') : more ? t('다음 보고 때, 늦어도 끝나기 전에 받습니다', 'it gets this with its next report, or before it ends at the latest') : t('Dot 응답을 기다립니다', 'waiting for the Dot')].join(' · '));
+    } catch (err) {
+      if (err.status === 401) return signedOut(expired);
+      // The browser lost its approval: deviceLost() has already closed the console.
+      if (!now.csrf) return;
+      if (err instanceof Rejection && err.status > 0 && err.status < 500 && err.status !== 408) {
+        pending = null;
+        stale();
+        tell(dotSays(dotRefusal(err, more), true));
+      } else {
+        // Kept whole (request ID, payload): the next press sends exactly the same request.
+        dotSays('');
+        tell(t('처리 여부를 확인하지 못했습니다. ‘같은 요청 다시 보내기’는 같은 요청 번호로 보내 중복을 막습니다.',
+          'Could not confirm whether it went through. ‘Retry same request’ resends the same request ID, so nothing is duplicated.'));
+      }
+    } finally {
+      release();
+    }
+    if (!now.csrf) return;
+    refresh(done).then(back);
+    if (done) tell(notice);
+  }
+
+  // In a room that a lead directs, what the owner sends to its agents goes on beside the lead's work. Asked once for each room.
+  const besideLead = new Set();
+  async function mayPassLead() {
+    if (!now.room?.led || besideLead.has(now.job)) return true;
+    const here = now.job, more = adding();
+    if (!await confirmAction({ title: t('리드가 지휘 중인 방입니다', 'A lead is directing this room'), where: fleet.label(here),
+      text: (more ? t('이 글은 리드를 거치지 않고 작업자에게 바로 갑니다. ', 'This goes straight to the worker, without passing the lead. ')
+        : t('이 지시는 리드를 거치지 않고 따로 진행됩니다. ', 'This instruction goes on beside the lead’s work, without passing the lead. ')) +
+        t('리드에게도 이 방의 기록으로 보입니다.', 'The lead can see it in the room’s record.'),
+      ok: more ? t('덧붙이기', 'Add it') : t('지시 보내기', 'Send it') })) return false;
+    besideLead.add(here);
+    return now.job === here;
+  }
+
+  $('compose').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (now.busy) return;
+    if (pending) return post();
+    if (dotActive()) {
+      controls();
+      if (submit.disabled || !await mayPassLead() || now.busy || submit.disabled) return;
+      const text = await withFiles();
+      if (text !== null && dotActive() && !submit.disabled) startDot(text);
+      return;
+    }
+    const shown = effective();
+    controls();
+    let plan = effective();
+    // The session choice changed under the button: let the owner see the new one before sending.
+    if (plan.op !== shown.op || plan.id !== shown.id || submit.disabled) return;
+    if (plan.op === 'send' && (!await mayPassLead() || now.busy)) return;
+    const text = await withFiles();
+    if (text === null || dotActive()) return;
+    plan = effective();
+    if (plan.op === shown.op && plan.id === shown.id && !submit.disabled) start(plan.op, text, plan.id);
+  });
+  body.addEventListener('input', () => {
+    // An emptied box answers no request any more.
+    if (now.draft.again && !body.value.trim()) {
+      now.draft.again = '';
+      paintAgain();
+    }
+    checkScope();
+    updateSubmit();
+  });
+  // Ctrl+Enter (⌘+Enter on Mac) sends from the text box.
+  body.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.isComposing) return;
+    event.preventDefault();
+    $('compose').requestSubmit();
+  });
+  op.addEventListener('change', () => {
+    if (now.busy || pending || now.draft.link) return;
+    now.draft.mode = op.value;
+    controls();
+  });
+  cancel.addEventListener('click', () => {
+    if (now.busy) return;
+    if (pending) {
+      if (!window.confirm(t('이 요청은 이미 처리됐을 수 있습니다. 재시도를 중단해도 전송은 취소되지 않습니다. 중단할까요?',
+        'This request may already have gone through. Stopping retries does not cancel it. Stop retrying?'))) return;
+      pending = null;
+      tell(dotSays(t('재시도를 중단했습니다. 새 요청을 보내기 전에 기록을 확인하세요.', 'Stopped retrying. Check the messages before sending a new request.')));
+      // The choice was kept for the retry alone: its worker may have ended meanwhile.
+      dropUnusable();
+      paintTargets();
+    } else {
+      remember();
+      now.draft.link = null;
+      restore();
+      tell(t('이전 작성 내용으로 돌아왔습니다.', 'Back to what you were writing before.'));
+    }
+    controls();
+    body.focus();
+  });
+
+  return { updateSubmit, paint: paintCompose, paintProblem, paintAgain, act, get pending() { return pending; }, dropPending,
+    clear() { dropPending(); besideLead.clear(); } };
+}

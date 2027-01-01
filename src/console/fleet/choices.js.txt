@@ -1,0 +1,204 @@
+// Model and effort for each PC agent the draft goes to, and applying a preset to them.
+function createChoices({ dom, words, read, pcs, roomlist, picker, now, openPresets }) {
+  const { t, $, create, setText, setAttr, button, sync, toolName } = dom;
+  const { isEffort, effortLabel } = words;
+  const { isModel } = read;
+  const { providerOf, isPC } = pcs;
+  const { targetName } = roomlist;
+  const { makePicker, readPicker, setPicker, issue, effortIssue } = picker;
+
+  const choices = new Map(); // job \0 scope \0 target -> { model, effort, manual, touched }
+
+  const selBox = $('selections'), presetBar = $('preset-bar'), presetChips = $('preset-chips');
+  const presetSave = $('preset-save'), presetEdit = $('preset-edit');
+  let last = null; // { c, s } of the latest compose render
+
+  function scopeOf(c) {
+    const r = c?.room;
+    if (!r || !Array.isArray(r.targets)) return null;
+    if (c.mode === 'send') {
+      const rows = c.selected.map(id => r.targets.find(t => t.id === id)).filter(isPC)
+        .map(target => ({ target, defaults: { model: '', effort: '' } }));
+      return { kind: 'send', base: r.job + '\u0000send', rows };
+    }
+    if (c.mode === 'replace' && c.message) {
+      const target = r.targets.find(t => t.id === c.message.to && isPC(t));
+      const defaults = {
+        model: isModel(c.message.model) ? c.message.model : '',
+        effort: isEffort(c.message.effort) ? c.message.effort : ''
+      };
+      return { kind: 'replace', base: r.job + '\u0000replace\u0000' + c.message.id, rows: target ? [{ target, defaults }] : [] };
+    }
+    return null;
+  }
+
+  function choice(s, row) {
+    const key = s.base + '\u0000' + row.target.id;
+    let value = choices.get(key);
+    if (!value) {
+      value = { ...row.defaults, manual: false, touched: false };
+      choices.set(key, value);
+    }
+    return [key, value];
+  }
+
+  function rowsOf(c, s) {
+    return (s?.rows || []).map(row => {
+      const [key, value] = choice(s, row);
+      return { key, row, value, kept: s.kind === 'replace', provider: providerOf(c.room.hostId, row.target.providerId) };
+    });
+  }
+
+  function makeSel() {
+    const node = create('div', 'sel');
+    const head = create('div', 'sel-head');
+    const who = create('span', 'sel-target'), tool = create('span', 'sel-tool');
+    head.append(who, tool);
+    const picker = makePicker();
+    const error = create('p', 'sel-error');
+    node.append(head, picker.wrap, error);
+    node.parts = { who, tool, picker, error };
+    picker.onchange = () => {
+      const item = node.item;
+      if (!item) return;
+      Object.assign(item.value, readPicker(picker), { touched: true });
+      setText(error, blocking(item));
+      now.ctx?.changed();
+    };
+    return node;
+  }
+  function updateSel(node, item, locked) {
+    node.item = item;
+    const { who, tool, picker, error } = node.parts;
+    const p = item.provider;
+    const shown = targetName(item.row.target);
+    setText(who, shown);
+    setAttr(who, 'title', item.row.target.id);
+    setText(tool, p ? [...new Set([p.name, toolName(p.kind)])].filter(x => x && x !== shown)
+      .concat(p.available ? [] : [t('지금 사용 불가', 'Unavailable now')]).join(' · ')
+      : now.state === 'ready' ? t('도구 정보 없음 · 기본값과 직접 입력만 가능', 'No tool information · default or manual entry only') : t('도구 정보를 불러오는 중…', 'Loading tool information…'));
+    node.dataset.available = String(!p || p.available);
+    setPicker(picker, p, item.value, locked, targetName(item.row.target));
+    setText(error, blocking(item));
+  }
+  function clearChoices() {
+    last = null;
+    choices.clear();
+    if (selBox) selBox.replaceChildren();
+    if (presetChips) presetChips.replaceChildren();
+  }
+  // What the box shows for the draft of app.js.
+  function paintChoices(c) {
+    if (!selBox) return;
+    const s = scopeOf(c);
+    last = { c, s };
+    const rows = rowsOf(c, s);
+    sync(selBox, rows, makeSel, (node, item) => updateSel(node, item, c.locked));
+    selBox.hidden = !rows.length;
+    paintPresets(c, s);
+  }
+  // Selections sent with a new instruction: every selected PC target. With a replacement only an
+  // explicit change is sent, so the original model and effort stay otherwise.
+  function selections(c) {
+    const s = scopeOf(c);
+    return rowsOf(c, s).filter(item => s.kind === 'send' || item.value.touched)
+      .map(item => ({ target: item.row.target.id, model: item.value.model, effort: item.value.effort }));
+  }
+  function choiceProblem(c) {
+    const s = scopeOf(c);
+    for (const item of rowsOf(c, s)) {
+      const message = blocking(item);
+      if (message) return targetName(item.row.target) + ': ' + message;
+    }
+    return '';
+  }
+  // An untouched replacement keeps its original model and level and sends neither again.
+  const blocking = item => item.kept && !item.value.touched ? '' : issue(item.value, item.provider);
+
+  function makePresetChip() {
+    const b = button('preset-chip');
+    b.append(create('span', 'chip-name'), create('span', 'chip-meta'));
+    b.addEventListener('click', () => b.preset && applyPreset(b.preset));
+    return b;
+  }
+  const presetUnsupported = p => {
+    const provider = providerOf(p.hostId, p.providerId);
+    return !!provider && !!effortIssue(p, provider);
+  };
+  function presetSummary(p) {
+    const provider = providerOf(p.hostId, p.providerId);
+    return [provider?.name || p.providerId, p.model || t('기본 모델', 'Default model'), p.effort ? t('추론 ', 'Reasoning ') + effortLabel(p.effort) : t('기본 추론 수준', 'Default reasoning level')].join(' · ');
+  }
+
+  function paintPresets(c, s) {
+    const r = c?.room;
+    const pcs = r?.hostId ? r.targets.filter(t => isPC(t) && !t.disabled) : [];
+    const pool = s?.kind === 'replace' ? s.rows.map(x => x.target) : pcs;
+    // A Dot worker target (c.dot) takes no PC preset: the bar hides until the owner picks a PC recipient again.
+    const visible = !!s && !c.dot && !!r?.hostId && pool.length > 0;
+    presetBar.hidden = !visible;
+    if (!visible) return;
+    const usable = now.presets.filter(p => p.hostId === r.hostId && pool.some(t => t.providerId === p.providerId))
+      .map(p => ({ ...p, key: p.id }));
+    sync(presetChips, usable, makePresetChip, (b, p) => {
+      b.preset = p;
+      const off = presetUnsupported(p);
+      const meta = presetSummary(p) + (off ? t(' · 지원 안 함', ' · not supported') : '');
+      setText(b.firstChild, p.name);
+      setText(b.lastChild, meta);
+      if (b.disabled !== (c.locked || off)) b.disabled = c.locked || off;
+      b.dataset.unsupported = String(off);
+      setAttr(b, 'title', off ? t('이 PC가 더는 이 모델의 추론 수준을 지원하지 않습니다. 프리셋 편집에서 고치세요.', 'This PC no longer supports this reasoning level for the model. Fix it in Edit presets.') : null);
+      setAttr(b, 'aria-label', t('프리셋 적용 · ', 'Apply preset · ') + p.name + ' · ' + meta);
+    });
+    presetChips.hidden = !usable.length;
+    // Every device applies presets; the server saves them from one that gives tasks.
+    const saves = now.state === 'ready' && !['view', 'read'].includes(window.madangAccess);
+    presetSave.hidden = s.rows.length !== 1 || !saves;
+    presetSave.disabled = c.locked || s.rows.length !== 1
+      || !!issue(choice(s, s.rows[0])[1], providerOf(r.hostId, s.rows[0].target.providerId));
+    presetEdit.hidden = !saves;
+    presetEdit.disabled = c.locked;
+    setText(presetEdit, usable.length || now.presets.length ? t('프리셋 편집', 'Edit presets') : t('프리셋 만들기', 'Create preset'));
+  }
+
+  function applyPreset(p) {
+    if (!last || !now.ctx) return;
+    const { c, s } = last;
+    if (c.locked || !s || presetUnsupported(p)) return;
+    let targets;
+    if (s.kind === 'send') {
+      const matching = c.room.targets.filter(t => isPC(t) && !t.disabled && t.providerId === p.providerId);
+      if (!matching.length) return;
+      targets = matching.filter(t => c.selected.includes(t.id));
+      if (!targets.length) {
+        targets = [matching[0]];
+        now.ctx.select(matching[0].id);
+      }
+    } else {
+      targets = s.rows.map(x => x.target).filter(t => t.providerId === p.providerId);
+    }
+    for (const t of targets)
+      choices.set(s.base + '\u0000' + t.id, { model: p.model, effort: p.effort, manual: false, touched: true });
+    now.ctx.changed();
+    now.ctx.tell(t('‘' + p.name + '’ 적용 · ', 'Applied ‘' + p.name + '’ · ') + targets.map(targetName).join(', '));
+  }
+
+  if (presetBar) {
+    presetEdit.addEventListener('click', () => openPresets());
+    presetSave.addEventListener('click', () => {
+      if (!last?.s?.rows.length) return;
+      const { c, s } = last;
+      const row = s.rows[0];
+      const value = choice(s, row)[1];
+      const provider = providerOf(c.room.hostId, row.target.providerId);
+      openPresets({
+        hostId: c.room.hostId, providerId: row.target.providerId, model: value.model, effort: value.effort,
+        name: [provider?.name || row.target.providerId, value.model || '', value.effort ? t('추론 ', 'Reasoning ') + effortLabel(value.effort) : '']
+          .filter(Boolean).join(' ').slice(0, 60)
+      });
+    });
+  }
+
+  return { clear: clearChoices, paint: paintChoices, selections, problem: choiceProblem };
+}

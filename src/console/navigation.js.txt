@@ -1,0 +1,703 @@
+// 마당 작업 콘솔 — 콘솔 설정 메뉴와 '이 PC 설정' 열기.
+// Groups what this console changes (saved on the server, applied at once, works on a phone) apart from what
+// each PC changes in its own Madang Host (saved there). Room management is fleet.js's: this menu only calls
+// window.madangFleet.manageRooms() after it closes.
+// Standalone and deferred. Builds its DOM with createElement only (no innerHTML from data, no inline
+// handlers) and reaches other features only by clicking their existing buttons. The PC list is that of the project
+// chooser (window.madangFleet), read, kept and changed there alone. Writes POST /console/api/settings-request and, for
+// approvers, POST /console/api/host-disable, both through window.madangTrust.send like every other change.
+// Where browsers are registered (window.madangAccess is 'view' | 'read' | 'work' | 'approve'), the menu follows that access.
+// Shows names, status and model IDs only — never paths. Approvers may also disconnect a connected PC
+// (POST /console/api/host-disable) after an in-app confirmation.
+// English when the page sets window.madangEnglish === true before this script; Korean otherwise.
+function startNavigation() {
+  const { $, t, serverText, phone: mobile, text, toolName, create: el, setText, attrs, drawIcon, iconButton, sync, redraw, whenBack } = createPage();
+  const SECTIONS = [
+    ['providers', t('이 PC 에이전트', 'This PC agents'), t('도구, 로그인, 기본 모델', 'Tools, sign-in, default model')],
+    ['roots', t('작업 공간', 'Workspaces'), t('폴더 없이 시작하거나 프로젝트 폴더 선택', 'Start without a folder or choose project folders')],
+    ['policy', t('권한', 'Permissions'), t('이 PC 권한', 'This PC’s permission')],
+    ['server', t('연결과 시작', 'Connection and startup'), t('서버, PC 이름, 자동 시작', 'Server, PC name, auto start')],
+  ];
+  const SECTION_NAME = new Map(SECTIONS.map(s => [s[0], s[1]]));
+
+  // Fixed path data only; never data from the server.
+  const PATHS = {
+    dot: ['M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16z', 'M12 9v6M9 12h6'],
+    gear: ['M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4z',
+      'M19.4 13.5a7.7 7.7 0 0 0 0-3l2-1.5-2-3.4-2.3.9a7.6 7.6 0 0 0-2.6-1.5L14 2.5h-4l-.5 2.5A7.6 7.6 0 0 0 6.9 6.5l-2.3-.9-2 3.4 2 1.5a7.7 7.7 0 0 0 0 3l-2 1.5 2 3.4 2.3-.9a7.6 7.6 0 0 0 2.6 1.5l.5 2.5h4l.5-2.5a7.6 7.6 0 0 0 2.6-1.5l2.3.9 2-3.4z'],
+    key: ['M10.9 12.1 20 3M16.5 6.5l3 3M14 9l2 2', 'M8 19a4 4 0 1 0 0-8 4 4 0 0 0 0 8z'],
+    folder: ['M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z'],
+    shield: ['M12 3 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6z', 'M9 12l2 2 4-4'],
+    sliders: ['M4 7h10M18 7h2M4 17h4M12 17h8', 'M16 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM10 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4z'],
+    monitor: ['M5 4h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z', 'M8 20h8M12 16v4'],
+    pin: ['M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z', 'M12 12.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z'],
+    send: ['M4 12 20 4l-6 16-2.5-6.5z', 'M11.5 13.5 20 4'],
+    external: ['M14 4h6v6M20 4l-9 9', 'M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'],
+    chevron: ['M9 6l6 6-6 6'],
+    x: ['M6 6l12 12M18 6 6 18'],
+    refresh: ['M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5'],
+    rooms: ['M4 5h7v6H4zM13 5h7v6h-7zM4 13h7v6H4z', 'M16.5 13.5v5M14 16h5'],
+    phone: ['M8 2.5h8a2 2 0 0 1 2 2v15a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2z', 'M10.5 18.5h3'],
+    list: ['M9 6h11M9 12h11M9 18h11', 'M4.5 6h.01M4.5 12h.01M4.5 18h.01'],
+    globe: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M3 12h18M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3z'],
+  };
+  const icon = (name, size = 18) => drawIcon(PATHS[name], size, 'nav-ic');
+  const button = (cls, label, ic) => iconButton(cls, label, ic && icon(ic));
+
+  // ---------- server ----------
+
+  // '' on a server that registers no browsers.
+  const access = () => ['view', 'read', 'work', 'approve'].includes(window.madangAccess) ? window.madangAccess : '';
+  // Places on the owner's PC: one copy in errors.js (window.madangPlaces).
+  const PLACE = (key, ko, en) => window.madangPlaces?.[key]?.text || t(ko, en);
+  const SECURITY = PLACE('security', '이 PC 설정 → 보안과 기기', 'This PC settings → Security and devices');
+  const DOTS = PLACE('dot', '이 PC 설정 → Dot', 'This PC settings → Dot');
+  const DEVICES_AT = t('‘' + SECURITY + '’나 등록한 기기의 ‘콘솔 설정 → 브라우저와 휴대폰’', '‘' + SECURITY + '’, or ‘Console settings → Browsers and phones’ on a registered device,');
+  const BROWSERS = t('브라우저와 휴대폰', 'Browsers and phones');
+  const APPROVE_NAME = t('작업 지시와 승인', 'Assign and approve');
+  const KEY_DESC = t('비밀번호 변경, 패스키 추가', 'Change the password, add a passkey');
+  const PERM_DESC = t('PC 권한 보기, 승인 대기, 승인 기록', 'The PC’s permission, pending approvals, approval history');
+  // Reasons shown as a chip on an item that cannot be used here; the item stays visible.
+  const NEED_APPROVE = t('‘' + APPROVE_NAME + '’ 기기 필요', 'Needs ‘' + APPROVE_NAME + '’');
+  const NEED_ROOM = t('방을 연 뒤', 'Open a room first');
+  const LOADING_ROOMS = t('방을 불러오는 중…', 'Loading rooms…');
+  const ONE_PC = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  const NOT_HERE = t('이 PC 전용 서버라 안 됨', 'Not on a server for this PC only');
+  // The project and room chooser; the bar's button, its heading and the tab title use the same name.
+  const PROJECTS = t('프로젝트와 방', 'Projects and rooms');
+  const OPEN_ROOM_FIRST = t('먼저 ‘' + PROJECTS + '’에서 방을 여세요.', 'Open a room first in ‘' + PROJECTS + '’.');
+
+  // Without an answer, or with one that does not tell, it may have been done all the same. unknown: the words for that.
+  async function change(path, payload, unknown) {
+    try {
+      if ((await window.madangTrust.send(path, payload))?.ok === true) return;
+    } catch (err) {
+      if (err.code === 'device_unavailable' || err.status > 0 && err.status < 500 && err.status !== 408) throw err;
+    }
+    throw Object.assign(new Error(unknown), {unknown: true});
+  }
+  function explain(err, fallback) {
+    if (err?.unknown) return err.message;
+    if (err?.name === 'AbortError' || err instanceof TypeError) return t('연결이 끊겼습니다. 연결 상태를 확인하고 다시 시도하세요.', 'The connection dropped. Check the connection and try again.');
+    const device = window.madangTrust?.text(err?.message);
+    if (device) return device;
+    if (err?.status === 401 || err?.status === 403) return t('로그인이 끝났습니다. 새로고침한 뒤 다시 로그인하세요.', 'Your sign-in has ended. Refresh and sign in again.');
+    if (err?.status === 429) return t('요청이 너무 많습니다. 잠시 뒤 다시 시도하세요.', 'Too many requests. Try again in a moment.');
+    if (err?.status === 404) return t('그 PC가 이미 없습니다. 다시 불러오세요.', 'That PC is already gone. Reload.');
+    if (typeof err?.message === 'string' && /[ㄱ-힣]/.test(err.message)) return serverText(err.message);
+    return fallback;
+  }
+
+  // ---------- dialog ----------
+
+  const nav = {from: null};
+  let dialog, hostBox, hostHint, hostMsg, hereMsg, whereSub, whereRoom, permItem, roomsItem, keyItem, pairItem, connectItem, devicesItem, presetItem;
+  let offDialog, offTitle, offText, offMsg, offOk, offCancel, offHost = null, offBusy = false;
+
+  function build() {
+    dialog = attrs(el('dialog', 'nav-sheet'), {id: 'nav-settings', 'aria-labelledby': 'nav-title', 'aria-describedby': 'nav-lede'});
+    const head = el('header', 'nav-head');
+    const title = el('h2', null, t('콘솔 설정', 'Console settings'));
+    title.id = 'nav-title';
+    const close = button('icon', null, 'x');
+    attrs(close, {'aria-label': t('닫기', 'Close'), title: t('닫기', 'Close')});
+    close.addEventListener('click', () => dialog.close());
+    head.append(title, close);
+
+    const scroll = el('div', 'nav-scroll');
+    // Where the owner is, and the one rule of this screen against the PC's.
+    const where = el('div', 'nav-where'), whereText = el('span', 'nav-where-text');
+    whereSub = el('span', 'nav-where-sub');
+    whereRoom = el('span', 'nav-where-room');
+    whereText.append(whereSub, whereRoom);
+    where.append(el('span', 'nav-where-chip', t('작업 콘솔', 'Work console')), whereText);
+    const rules = attrs(el('ul', 'nav-rules'), {id: 'nav-lede', 'aria-label': t('저장 방식', 'How changes are saved')});
+    const rule = (kind, name, what) => {
+      const li = attrs(el('li'), {'data-kind': kind});
+      li.append(el('span', 'nav-rule-name', name), el('span', 'nav-rule-what', what));
+      rules.append(li);
+    };
+    rule('console', t('작업 콘솔', 'Work console'), ONE_PC
+      ? t('바꾸면 바로 저장됩니다. 이 서버는 이 PC 전용이라 다른 기기에서는 열리지 않습니다.', 'Changes are saved at once. This server is for this PC only, so other devices cannot open it.')
+      : t('바꾸면 서버에 바로 저장되어 모든 기기에 적용됩니다. 휴대폰에서도 됩니다.',
+        'Changes are saved on the server at once and apply on every device. Works on a phone too.'));
+    rule('pc', t('이 PC 설정', 'This PC settings'), t('각 PC의 Madang Host에서 바꿉니다. 저장 막대가 나타나면 저장해야, 나머지는 누르는 즉시 적용됩니다.',
+      'Changed in each PC’s Madang Host. What shows the save bar applies when saved, the rest right away.'));
+    hereMsg = attrs(el('p', 'nav-msg'), {'aria-live': 'polite'});
+
+    // 1. this project and room: their own panels. Moving between rooms is the top bar's ‘Projects and rooms’ (Alt+P).
+    const roomSec = section('nav-room', t('이 프로젝트와 방', 'This project and room'), null);
+    const roomItems = el('ul', 'nav-items');
+    roomItems.append(
+      (permItem = item('shield', t('권한과 승인', 'Permissions and approvals'), PERM_DESC, openPermissions)),
+      (roomsItem = item('rooms', t('방 관리', 'Manage rooms'), t('방 이름, 닫기와 다시 열기', 'Room names, closing and reopening'), openRooms)));
+    roomSec.append(roomItems);
+
+    // 2. connections and devices: everything that comes in, a Dot, a browser or a PC, then the connected PCs with their requests and disconnect.
+    const pcs = section('nav-pcs', t('연결과 기기', 'Connections and devices'),
+      t('이 서버에 새로 들어오는 것은 여기서 허용합니다.', 'Whatever is new on this server is let in here.'));
+    const pairItems = el('ul', 'nav-items');
+    pairItems.append(
+      (connectItem = item('dot', t('Dot 연결', 'Connect a Dot'), t('‘새 연결’ 창에서 ChatGPT의 Dot을 연결', 'Connects a Dot in ChatGPT, in the ‘New connection’ window'), openConnect)),
+      (devicesItem = item('phone', BROWSERS, '', openDevices)),
+      (pairItem = item('monitor', t('PC 연결', 'Connect a PC'), t('새 PC의 ID와 8자리 코드를 넣어 승인', 'Enter a new PC’s ID and 8-digit code to approve it'), openPair)));
+    const pcsHead = el('div', 'nav-sub-head');
+    const pcsTitle = el('h4', null, t('연결된 PC', 'Connected PCs'));
+    pcsTitle.id = 'nav-pcs-list-h';
+    const reload = button('quiet nav-reload', t('새로고침', 'Refresh'), 'refresh');
+    reload.addEventListener('click', () => showHosts(window.madangFleet.reload()));
+    pcsHead.append(pcsTitle, reload);
+    hostMsg = attrs(el('p', 'nav-msg'), {'aria-live': 'polite'});
+    hostBox = attrs(el('div', 'nav-hosts'), {role: 'group', 'aria-labelledby': 'nav-pcs-list-h'});
+    hostHint = el('p', 'nav-hint');
+    pcs.append(pairItems, pcsHead, hostHint, hostMsg, hostBox);
+
+    // 3. how this owner signs in
+    const devSec = section('nav-here', t('내 로그인', 'My sign-in'), null);
+    const devItems = el('ul', 'nav-items');
+    devItems.append((keyItem = item('key', t('비밀번호와 패스키', 'Password and passkeys'), KEY_DESC, openSecurity)));
+    devSec.append(devItems);
+
+    // 4. preferences: model presets and the display language (window.madangLanguagePicker)
+    const prefSec = section('nav-prefs', t('환경', 'Preferences'), null);
+    const presetItems = el('ul', 'nav-items');
+    presetItems.append((presetItem = item('sliders', t('모델 프리셋', 'Model presets'), t('자주 쓰는 PC·에이전트·모델 조합 · 모든 기기에서 같음', 'Saved PC, agent and model choices · same on every device'),
+      () => canAsk() ? clickExisting('presets-open', 'preset-edit') : say(window.madangTrust.text('device_access')))));
+    const lang = attrs(el('div', 'nav-lang'), {id: 'nav-lang'});
+    const langHead = el('p', 'nav-field', t('언어 · 이 브라우저에만 저장', 'Language · saved in this browser only'));
+    const picker = attrs(el('div'), {'data-language-picker': true});
+    lang.append(langHead, picker);
+    prefSec.append(presetItems, lang);
+
+    // 5. This PC settings, last: it opens another app on this computer (PC browsers only).
+    scroll.append(where, rules, hereMsg, roomSec, pcs, devSec, prefSec, findHelp());
+    dialog.append(head, scroll);
+    dialog.addEventListener('close', () => {
+      // This event comes a little after closing, when the menu may be open again.
+      if (dialog.open) return;
+      const back = nav.from;
+      nav.from = null;
+      if (back && back.isConnected && !back.closest('[hidden]') && getComputedStyle(back).display !== 'none') back.focus();
+    });
+    // Close on a click on the backdrop.
+    dialog.addEventListener('click', e => { if (e.target === dialog) dialog.close(); });
+    document.body.append(dialog);
+    if (typeof window.madangLanguagePicker === 'function') window.madangLanguagePicker(picker);
+    else lang.hidden = true;
+    // With the PCs come the names of their projects, and so that of the open room.
+    window.madangFleet.watchRooms(() => { if (dialog.open) paintWhere(); });
+    window.madangFleet.watchHosts(() => {
+      if (!dialog.open) return;
+      paintWhere();
+      drawHosts();
+    });
+    buildDisable();
+  }
+
+  // The open room as fleet.js names it; '' with no room.
+  function currentRoom() {
+    const job = $('rooms')?.value || '';
+    if (!job) return {job: '', label: ''};
+    const label = typeof window.madangFleet?.label === 'function' ? window.madangFleet.label(job) : job;
+    return {job, label: text(label, 200) || job};
+  }
+  function paintWhere() {
+    const {job, label} = currentRoom(), a = access(), unread = !job && $('rooms')?.options.length > 0;
+    setText(whereSub, label ? t('지금 보는 방', 'Current room') : unread ? '' : t('‘' + PROJECTS + '’에서 방을 고르세요', 'Choose a room in ‘' + PROJECTS + '’'));
+    setText(whereRoom, label || (unread ? LOADING_ROOMS : t('아직 연 방이 없습니다', 'No room open yet')));
+    const need = job ? '' : unread ? LOADING_ROOMS : NEED_ROOM;
+    limit(permItem, need);
+    limit(roomsItem, need, !a || a === 'approve' ? t('방 이름, 닫기와 다시 열기', 'Room names, closing and reopening')
+      : t('방 목록 보기 · 닫기와 다시 열기는 ‘' + APPROVE_NAME + '’ 기기에서', 'See the rooms · closing and reopening need ‘' + APPROVE_NAME + '’'));
+    if (job && typeof window.madangFleet?.manageRooms !== 'function') limit(roomsItem, t('준비 중', 'Not ready'));
+  }
+  function section(id, heading, hint) {
+    const s = attrs(el('section', 'nav-sec'), {'aria-labelledby': id + '-h'});
+    const head = el('div', 'nav-sec-head');
+    const h = el('h3', null, heading);
+    h.id = id + '-h';
+    head.append(h);
+    s.append(head);
+    if (hint) s.append(el('p', 'nav-hint', hint));
+    return s;
+  }
+
+  function item(ic, label, desc, run) {
+    const li = el('li');
+    const b = el('button', 'nav-item');
+    b.type = 'button';
+    const body = el('span', 'nav-item-text');
+    const why = el('span', 'nav-why');
+    why.hidden = true;
+    body.append(el('span', 'nav-item-title', label), el('span', 'nav-item-desc', desc), why);
+    b.append(icon(ic, 20), body, icon('chevron', 16));
+    b.addEventListener('click', run);
+    li.append(b);
+    li.button = b;
+    li.desc = b.querySelector('.nav-item-desc');
+    li.why = why;
+    return li;
+  }
+
+  // Click an existing control after this sheet closes, so its own dialog opens on top and gets focus.
+  // An item that cannot be used here stays visible, dimmed, with its reason as a chip.
+  function limit(li, reason, desc) {
+    li.button.setAttribute('aria-disabled', String(!!reason));
+    li.why.textContent = reason || '';
+    li.why.hidden = !reason;
+    if (desc != null) li.desc.textContent = desc;
+  }
+
+  function clickExisting(...ids) {
+    const target = ids.map($).find(b => b && !b.disabled);
+    if (!target) { say(t('지금은 열 수 없습니다. 새로고침해 보세요.', 'This cannot open right now. Try refreshing.')); return; }
+    nav.from = null;
+    dialog.close();
+    requestAnimationFrame(() => target.click());
+  }
+
+  // trust.js draws both windows for a device that may approve. For any other, connecting a Dot is hidden and the browsers' item shows the address.
+  function trustWindow(name) {
+    // Focus comes back to the menu button when that window closes.
+    nav.from = $('nav-open');
+    dialog.close();
+    requestAnimationFrame(() => window.madangTrust[name]());
+  }
+  const ONLY_THIS_PC = t('이 서버는 이 PC 안에서만 열립니다. 다른 곳에서도 쓰려면 이 PC 설정 → 연결과 시작에서 Cloudflare 서버로 바꾸세요.',
+    'This server only opens on this PC. To use it elsewhere too, change to a Cloudflare server in This PC settings → Connection and startup.');
+  function openConnect() {
+    if (ONE_PC) return say(ONLY_THIS_PC);
+    trustWindow('connect');
+  }
+  // The password belongs to the PC that created the server; a browser that may approve adds its passkey here.
+  function openSecurity() {
+    const a = access();
+    if (a && a !== 'approve') {
+      say(t('‘' + APPROVE_NAME + '’ 권한이 있는 기기에서만 패스키를 추가할 수 있습니다.', 'Only a device with ‘' + APPROVE_NAME + '’ can add a passkey.'));
+      return;
+    }
+    clickExisting('settings');
+  }
+  // The browsers, with the address for a new one. A device that cannot let one in gets the address only, and not a loopback one.
+  function openDevices() {
+    if (access() === 'approve') return trustWindow('devices');
+    if (ONE_PC) return say(ONLY_THIS_PC);
+    clickExisting('mobile-open');
+  }
+  // Room list of the current project, with names, close and reopen, drawn by fleet.js.
+  function openRooms() {
+    if (!currentRoom().job) {
+      say(OPEN_ROOM_FIRST);
+      return;
+    }
+    const manage = window.madangFleet?.manageRooms;
+    if (typeof manage !== 'function') {
+      say(t('지금은 방 관리를 열 수 없습니다. 새로고침해 보세요.', 'Room management cannot open right now. Try refreshing.'));
+      return;
+    }
+    nav.from = null;
+    dialog.close();
+    requestAnimationFrame(() => manage());
+  }
+  function openPair() {
+    const a = access();
+    if (a && a !== 'approve') {
+      say(t('‘' + APPROVE_NAME + '’ 권한이 있는 기기에서만 승인할 수 있습니다. 권한을 바꾸려면 ' + DEVICES_AT + '에서 이 브라우저를 삭제하고 다시 등록하세요.',
+        'Needs ‘' + APPROVE_NAME + '’ access. To change it, remove this browser in ' + DEVICES_AT + ' and register it again.'));
+      return;
+    }
+    clickExisting('pair-open', 'empty-pair');
+  }
+
+  // With a room open the panel always opens, empty or not; only ‘no room’ sends the owner to the chooser.
+  function openPermissions() {
+    if (!currentRoom().job) {
+      say(OPEN_ROOM_FIRST);
+      return;
+    }
+    nav.from = null;
+    dialog.close();
+    // The permissions sit in the room view; leave the project list and the history first.
+    if ($('projects') && !$('projects').hidden) $('projects-close')?.click();
+    window.madangHistory?.hide?.();
+    trackBar();
+    requestAnimationFrame(() => window.madangPermissions?.focus());
+  }
+
+  // The sticky top bar's height, for all the page scrolls to (app.css), and how much of it stands above the
+  // chooser, which leaves with the page on a phone (app.css). Both change with the width and language, so they are measured again
+  // on every resize.
+  let barObserver = null;
+  function trackBar() {
+    const bar = document.querySelector('#app > .bar');
+    if (!bar) return;
+    const set = () => {
+      const {top, height} = bar.getBoundingClientRect(), {style} = document.documentElement;
+      style.setProperty('--bar-h', Math.ceil(height) + 'px');
+      style.setProperty('--bar-up', Math.round($('projects-toggle').getBoundingClientRect().top - top - parseFloat(getComputedStyle(bar).paddingTop)) + 'px');
+    };
+    set();
+    if (!barObserver && typeof ResizeObserver === 'function') {
+      barObserver = new ResizeObserver(set);
+      barObserver.observe(bar);
+    }
+  }
+
+  function say(msg, tone = 'warn') {
+    hereMsg.dataset.tone = tone;
+    hereMsg.textContent = '';
+    requestAnimationFrame(() => { hereMsg.textContent = msg; });
+  }
+
+  // ---------- PCs ----------
+
+  // The list of the project chooser, so that both show the same PCs, drawn again whenever that one changes. asked: a read to wait for.
+  async function showHosts(asked) {
+    if (asked) {
+      hostBox.setAttribute('aria-busy', 'true');
+      drawHosts();
+      await asked;
+      hostBox.removeAttribute('aria-busy');
+    }
+    drawHosts();
+  }
+
+  function drawHosts() {
+    const {hosts, hostsProblem} = window.madangFleet;
+    if (hostBox.hasAttribute('aria-busy')) {
+      hostMsg.textContent = t('연결된 PC를 불러오는 중…', 'Loading connected PCs…');
+      delete hostMsg.dataset.tone;
+    } else if (hostsProblem) {
+      hostMsg.textContent = explain(hostsProblem, t('PC 목록을 불러오지 못했습니다. 다시 불러오세요.', 'Could not load the PC list. Try Reload.'));
+      hostMsg.dataset.tone = 'bad';
+    } else {
+      delete hostMsg.dataset.tone;
+      const online = hosts.filter(h => h.online).length;
+      hostMsg.textContent = hosts.length
+        ? t(`PC ${hosts.length}대 · 온라인 ${online}대`, `${hosts.length} ${hosts.length === 1 ? 'PC' : 'PCs'} · ${online} online`)
+        : t('연결된 PC가 없습니다.', 'No PCs connected yet.');
+    }
+    sync(hostBox, hosts, makeHost, updateHost, h => h.id);
+  }
+
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+  // A card stays while the list is read again, with what was opened, chosen or is being sent in it. card.host is the PC as last read.
+  function makeHost(h) {
+    const card = el('details', 'nav-host'), sum = el('summary'), head = el('span', 'nav-host-head');
+    const name = el('span', 'nav-host-name'), meta = el('span', 'nav-host-meta');
+    head.append(name, meta);
+    sum.append(attrs(el('span', 'nav-dot'), {'aria-hidden': 'true'}), head, icon('chevron', 16));
+    const body = el('div', 'nav-host-body'), id = el('p', 'nav-hint'), agents = el('div');
+    id.append('PC ID ', el('code', null, h.id));
+    // Disconnect: approvers only, and always behind an in-app confirmation.
+    const row = el('div', 'nav-disable-row'), off = attrs(button('nav-disable', t('PC 연결 해제', 'Disconnect PC'), 'x'), {'aria-haspopup': 'dialog'});
+    off.addEventListener('click', () => askDisable(card.host, off));
+    row.append(off, el('p', 'nav-hint', t('잃어버렸거나 더 쓰지 않는 PC의 연결을 끊습니다.', 'Disconnects a PC you lost or no longer use.')));
+    const ask = requestForm(card, h.id);
+    body.append(id, agents, ask, row);
+    card.append(sum, body);
+    card.parts = {name, meta, agents, ask, row, off};
+    return card;
+  }
+  function updateHost(card, h) {
+    const {name, meta, agents, ask, row, off} = card.parts, folders = h.projects.filter(p => p.id !== 'pc-workspace').length;
+    card.host = h;
+    card.dataset.online = String(h.online);
+    setText(name, h.title);
+    setText(meta, [h.online ? t('온라인', 'Online') : t('오프라인', 'Offline'),
+      t('PC 권한: ', 'PC permission: ') + window.madangPermission.name(h.permission),
+      t(`에이전트 ${h.providers.length}개`, count(h.providers.length, 'agent', 'agents')),
+      folders < h.projects.length ? t('폴더 없이 시작 가능', 'Can start without a folder') : '',
+      t(`프로젝트 ${folders}개`, count(folders, 'project', 'projects'))].filter(Boolean).join(' · '));
+    redraw(agents, [catalog(h)]);
+    ask.hidden = !canAsk();
+    row.hidden = !canDisable();
+    attrs(off, {'aria-label': t(h.title + ' 연결 해제', 'Disconnect ' + h.title)});
+  }
+  // read-only catalog: agent → models
+  function catalog(h) {
+    if (!h.providers.length) return el('p', 'nav-hint', t('등록된 에이전트가 없습니다.', 'No agents are registered.'));
+    const ul = attrs(el('ul', 'nav-agents'), {'aria-label': t(`${h.title}의 에이전트와 모델`, `Agents and models on ${h.title}`)});
+    for (const p of h.providers) {
+      const li = attrs(el('li', p.available ? '' : 'off'), {'data-key': p.id});
+      const top = el('div', 'nav-agent-top');
+      top.append(el('strong', null, p.name), el('span', 'nav-badge', toolName(p.kind)));
+      if (!p.available) top.append(el('span', 'nav-badge warn', t('사용 불가', 'Unavailable')));
+      li.append(top);
+      const def = p.model || p.defaultModel, models = p.models.length ? p.models : def ? [def] : [];
+      if (models.length) {
+        const m = attrs(el('ul', 'nav-models'), {'aria-label': t(`${p.name} 모델`, `${p.name} models`)});
+        for (const id of models) {
+          const c = attrs(el('li', id === def ? 'def' : '', id), {'data-key': id});
+          if (id === def) { c.append(el('span', 'sr', t(' (기본)', ' (default)'))); c.title = t('기본 모델', 'Default model'); }
+          m.append(c);
+        }
+        li.append(m);
+      } else li.append(el('p', 'nav-hint', t('도구 기본 모델', 'Tool default model')));
+      ul.append(li);
+    }
+    return ul;
+  }
+
+  // ---------- disconnecting a PC ----------
+
+  const canDisable = () => !access() || access() === 'approve';
+  const canAsk = () => canDisable() || access() === 'work';
+  // The confirmation sits on top of the settings sheet (both modal); it never sends anything by itself.
+  function buildDisable() {
+    offDialog = attrs(el('dialog', 'nav-off'), {id: 'nav-disable', 'aria-labelledby': 'nav-disable-title', 'aria-describedby': 'nav-disable-text'});
+    const box = el('div', 'nav-off-box');
+    offTitle = el('h2', null, '');
+    offTitle.id = 'nav-disable-title';
+    offText = el('div', 'nav-off-text');
+    offText.id = 'nav-disable-text';
+    offMsg = attrs(el('p', 'nav-msg'), {role: 'alert'});
+    const foot = el('div', 'nav-off-foot');
+    offCancel = button('quiet', t('취소', 'Cancel'));
+    offCancel.id = 'nav-disable-cancel';
+    offOk = button('nav-off-ok', t('PC 연결 해제', 'Disconnect PC'));
+    offOk.id = 'nav-disable-ok';
+    foot.append(offCancel, offOk);
+    box.append(offTitle, offText, offMsg, foot);
+    offDialog.append(box);
+    offCancel.addEventListener('click', () => { if (!offBusy) offDialog.close(); });
+    offDialog.addEventListener('cancel', event => { if (offBusy) event.preventDefault(); });
+    offDialog.addEventListener('click', event => { if (event.target === offDialog && !offBusy) offDialog.close(); });
+    // dialog.close() queues this event. After a cancel and an immediate reopen it arrives while the new opening
+    // is showing (open again), and after several closes in one task only the first finds a PC: either way a late
+    // event must not clear the PC the open confirmation is about or move focus behind it.
+    offDialog.addEventListener('close', () => {
+      if (offDialog.open || !offHost) return;
+      const back = offHost.opener;
+      offHost = null;
+      if (back?.isConnected) back.focus();
+      else dialog?.querySelector('.nav-head button')?.focus();
+    });
+    offOk.addEventListener('click', confirmDisable);
+    document.body.append(offDialog);
+  }
+  function askDisable(h, opener) {
+    if (!canDisable()) return say(t('‘' + APPROVE_NAME + '’ 권한이 있는 기기에서만 PC 연결을 끊을 수 있습니다.', 'Only a device with ‘' + APPROVE_NAME + '’ can disconnect a PC.'));
+    // A request in flight keeps its PC and its dialog.
+    if (offBusy) return;
+    offHost = {id: h.id, title: h.title, opener};
+    offTitle.textContent = t(h.title + ' 연결을 해제할까요?', 'Disconnect ' + h.title + '?');
+    const facts = el('ul', 'nav-off-facts');
+    for (const line of [
+      t('이 서버에서 이 PC를 비활성화합니다. 그 PC는 더 이상 지시를 받거나 결과를 보내지 못합니다.', 'This server cuts the PC off. It no longer receives instructions or sends results.'),
+      t('그 PC에서 진행 중인 작업은 이 서버에서 취소되고, 그 PC의 프로젝트는 비활성화됩니다.', 'Active tasks on that PC are cancelled on this server, and its projects are deactivated.'),
+      t('이 서버에 저장된 그 PC의 프리셋과 폴더 등록은 삭제됩니다.', 'The presets and folder registrations this server keeps for that PC are deleted.'),
+      t('그 PC에 있는 파일, 폴더, 이 PC 설정은 지우거나 바꾸지 않습니다.', 'Files, folders and This PC settings on that PC are not deleted or changed.'),
+      t('그 PC에서 실행 중인 작업이 멈췄는지는 이 콘솔에서 확인할 수 없습니다.', 'This console cannot confirm whether work already running on that PC stopped.'),
+    ]) facts.append(el('li', null, line));
+    const id = el('p', 'nav-hint');
+    id.append('PC ID ', el('code', null, h.id));
+    offText.replaceChildren(id, facts);
+    offMsg.textContent = '';
+    delete offMsg.dataset.tone;
+    offOk.disabled = offCancel.disabled = false;
+    offDialog.showModal();
+    offCancel.focus();
+  }
+  async function confirmDisable() {
+    if (offBusy || !offHost) return;
+    const target = offHost, back = whenBack();
+    offBusy = true;
+    offOk.disabled = offCancel.disabled = true;
+    offOk.setAttribute('aria-busy', 'true');
+    offMsg.textContent = t('연결을 해제하는 중…', 'Disconnecting…');
+    delete offMsg.dataset.tone;
+    try {
+      await change('host-disable', {hostId: target.id}, t('서버의 답이 없어 연결이 해제됐는지 알 수 없습니다. PC 목록을 다시 불러와 확인하세요.',
+        'The server did not answer, so it is unknown whether the PC was disconnected. Reload the PC list to check.'));
+      offBusy = false;
+      offDialog.close();
+      const done = t(target.title + ' 연결을 해제했습니다.', target.title + ' was disconnected.'), {dropHost} = window.madangFleet;
+      say(done, 'ok');
+      await showHosts(dropHost(target.id));
+      if (!window.madangFleet.hostsProblem) {
+        hostMsg.dataset.tone = 'ok';
+        hostMsg.textContent = done + ' ' + hostMsg.textContent;
+      }
+    } catch (err) {
+      offBusy = false;
+      offMsg.dataset.tone = 'bad';
+      offMsg.textContent = explain(err, t('연결을 해제하지 못했습니다. 잠시 뒤 다시 시도하세요.', 'Could not disconnect the PC. Try again in a moment.'));
+      offOk.disabled = offCancel.disabled = false;
+      back();
+    } finally {
+      offOk.removeAttribute('aria-busy');
+    }
+  }
+
+  // Ask the owner, at that PC, to change a section. Sends a notice only; nothing is changed or granted.
+  function requestForm(card, id) {
+    const box = el('div', 'nav-request');
+    const uid = 'nav-req-' + id;
+    const label = attrs(el('label', 'nav-field', t('PC에서 설정 요청', 'Ask for a change at the PC')), {for: uid});
+    const sel = el('select');
+    sel.id = uid;
+    for (const [v, t] of SECTIONS) { const o = el('option', null, t); o.value = v; sel.append(o); }
+    const send = button('nav-send', t('요청 보내기', 'Send request'), 'send');
+    const msg = attrs(el('p', 'nav-msg'), {'aria-live': 'polite', id: uid + '-msg'});
+    sel.setAttribute('aria-describedby', uid + '-hint');
+    const hint = el('p', 'nav-hint', t('그 PC에 알림만 보냅니다. 요청만으로는 아무것도 바뀌거나 허용되지 않습니다.',
+      'Sends a notice to that PC only. A request alone changes or allows nothing.'));
+    hint.id = uid + '-hint';
+    send.addEventListener('click', async () => {
+      if (send.getAttribute('aria-busy') === 'true') return;
+      const section = sel.value, back = whenBack();
+      send.setAttribute('aria-busy', 'true');
+      send.disabled = true;
+      msg.textContent = t('보내는 중…', 'Sending…');
+      delete msg.dataset.tone;
+      try {
+        await change('settings-request', {hostId: id, section}, t('서버의 답이 없어 요청이 갔는지 알 수 없습니다. 다시 보내도 알림은 하나만 남습니다.',
+          'The server did not answer, so it is unknown whether the request arrived. Sent again, it still leaves only one notice.'));
+        const later = card.host.online ? '' : t(' PC가 연결되면 표시됩니다.', ' It shows when the PC connects.');
+        msg.dataset.tone = 'ok';
+        msg.textContent = t(`‘${SECTION_NAME.get(section)}’ 요청을 보냈습니다.`, `Request for ‘${SECTION_NAME.get(section)}’ sent.`) + later;
+      } catch (err) {
+        msg.dataset.tone = 'bad';
+        msg.textContent = explain(err, t('보내지 못했습니다. 잠시 뒤 다시 시도하세요.', 'Could not send. Try again in a moment.'));
+      } finally {
+        send.removeAttribute('aria-busy');
+        send.disabled = false;
+        back();
+      }
+    });
+    const row = el('div', 'nav-row');
+    row.append(sel, send);
+    box.append(label, row, hint, msg);
+    return box;
+  }
+
+  // ---------- 'This PC settings' opener ----------
+
+  function findHelp() {
+    const s = section('nav-find', t('이 PC 설정 열기', 'Open This PC settings'),
+      t('이 컴퓨터의 Madang에서 에이전트, 작업 공간, 이 PC 권한, Dot, 자동화와 키, 보안을 관리합니다.',
+        'Manage agents, workspaces, this PC’s permission, Dot, automation and keys, and security in this computer’s Madang.'));
+    s.id = 'nav-find';
+
+    if (mobile()) {
+      // A phone or tablet cannot open the Madang Host of another computer.
+      const note = el('p', 'nav-note');
+      note.append(el('span', 'nav-why', t('PC에서만', 'At the PC only')), ' ',
+        t('휴대폰에서는 이 PC 설정을 열 수 없습니다.', 'This PC settings cannot open on a phone.') +
+          (canAsk() ? t(' ‘연결된 PC’에서 ‘PC에서 설정 요청’을 보내세요.', ' Send ‘Ask for a change at the PC’ from a card in ‘Connected PCs’.') : ''));
+      s.append(note);
+    } else {
+      // The madang:// link opens the Madang Host of the computer this browser runs on, through the OS. It
+      // carries no credential; the host issues its own one-use page link and opens it in a new browser tab
+      // this page cannot see. Only a user click follows the link — the page never opens it on its own.
+      const open = attrs(el('a', 'nav-open-pc', t('이 PC 설정 열기 ↗', 'Open This PC settings ↗')), {href: 'madang://settings/home'});
+      s.append(open, el('p', 'nav-hint', t('브라우저가 앱을 열지 못하면 이 PC의 마당 앱 폴더에서 Madang.exe --settings madang://settings/home 을 실행하세요.',
+        'If the browser cannot open the app, run Madang.exe --settings madang://settings/home in the Madang app folder on this PC.')));
+
+      // The targets Madang.exe accepts, collapsed by default.
+      const shortcuts = el('details', 'nav-more nav-shortcuts');
+      const ssum = el('summary');
+      ssum.append(el('span', null, t('항목별 바로가기', 'Section shortcuts')), icon('chevron', 16));
+      const sbody = el('div', 'nav-more-body');
+      const links = el('ul', 'nav-links');
+      for (const [v, name] of [['home', t('개요', 'Overview')], ...SECTIONS.slice(0, 3).map(x => [x[0], x[1]]),
+        ['dots', 'Dot'], ['automation', t('자동화와 키', 'Automation and keys')],
+        ['security', t('보안과 기기', 'Security and devices')], SECTIONS[3].slice(0, 2)]) {
+        const a = attrs(el('a', 'nav-link'), {href: 'madang://settings/' + v});
+        a.append(icon('external', 16), el('span', null, name));
+        const li = el('li');
+        li.append(a);
+        links.append(li);
+      }
+      sbody.append(links);
+      shortcuts.append(ssum, sbody);
+      s.append(shortcuts);
+    }
+
+    // Reference, collapsed: what lives where.
+    const more = el('details', 'nav-more');
+    const sum = el('summary');
+    sum.append(el('span', null, t('무엇을 어디서 바꾸나요', 'What changes where')), icon('chevron', 16));
+    const body = el('div', 'nav-more-body');
+    const map = el('dl', 'nav-map');
+    const pair = (where, what) => { const d = el('div'); d.append(el('dt', null, where), el('dd', null, what)); map.append(d); };
+    pair(t('작업 콘솔 (이 화면) · 바로 적용', 'Work console (this screen) · applies at once'),
+      t('지시와 답변, 받은 일, 방 기록(최신순), 참여자, 승인, 방 관리, 프리셋, 로그인, PC 연결 승인과 해제. 서버에 저장됩니다.',
+        'Instructions and answers, the inbox, room history (newest first), participants, approvals, rooms, presets, sign-in, approving and disabling PCs. Saved on the server.'));
+    pair(t('이 PC 설정 (각 PC) · 저장 막대가 나타나면 저장', 'This PC settings (each PC) · save when the save bar shows'),
+      t('이 PC 에이전트, 작업 공간, 이 PC 권한, 연결과 시작. 그 PC 앞에서만 바꿉니다.',
+        'This PC agents, workspaces, this PC’s permission, connection and startup. Only at that PC.'));
+    pair('Dot',
+      t('새 연결은 이 콘솔의 ‘콘솔 설정 → Dot 연결’이나 서버를 만든 PC의 ‘' + DOTS + '’에서 합니다. ‘Dot 사용’ 스위치와 완료 후 확인은 ‘' + DOTS + '’에, Dot 작업자는 이 콘솔의 받는 대상에도 있습니다. Dot의 PC 권한은 일손에서 정합니다.',
+        'A new connection is made in ‘Console settings → Connect a Dot’ here, or in ‘' + DOTS + '’ on the PC that created the server. The ‘Use this Dot’ switch and the check when done are in ‘' + DOTS + '’; Dot workers are also here under Recipients. What a Dot may do on the PC is set in Ilson.'));
+    pair(t('기기와 비밀번호', 'Devices and password'),
+      t('새 브라우저는 이 콘솔의 ‘콘솔 설정 → 브라우저와 휴대폰’이나 서버를 만든 PC의 ‘' + SECURITY + '’에서 번호를 확인하고 허용합니다. 마스터 비밀번호는 ‘' + SECURITY + '’에서만 바꿉니다.',
+        'A new browser is allowed after comparing its number in ‘Console settings → Browsers and phones’ here, or in ‘' + SECURITY + '’ on the PC that created the server. The master password changes only in ‘' + SECURITY + '’.'));
+    body.append(map);
+    more.append(sum, body);
+    s.append(more);
+    return s;
+  }
+
+  // ---------- entry ----------
+
+  function open(from) {
+    if (!dialog) build();
+    if (dialog.open) return;
+    nav.from = from || document.activeElement;
+    const a = access();
+    const approve = !a || a === 'approve';
+    paintWhere();
+    const waiting = window.madangTrust?.count() || 0;
+    connectItem.hidden = a !== 'approve';
+    limit(connectItem, ONE_PC ? NOT_HERE : '');
+    // A phone that cannot let another browser in needs no button to open itself on a phone.
+    devicesItem.hidden = a !== 'approve' && mobile();
+    devicesItem.button.querySelector('.nav-item-title').textContent = a === 'approve' ? BROWSERS : t('휴대폰에서 열기', 'Open on a phone');
+    if (a !== 'approve') limit(devicesItem, ONE_PC ? NOT_HERE : '', t('이 콘솔 주소를 QR로 보기', 'Show this console’s address as a QR code'));
+    else limit(devicesItem, '', waiting ? t('허용을 기다리는 새 브라우저 ' + waiting + '개', waiting === 1 ? '1 new browser waits to be let in' : waiting + ' new browsers wait to be let in')
+      : t('새 브라우저 허용, 콘솔 주소 QR, 등록한 브라우저 삭제', 'Let new browsers in, console address as a QR code, remove registered ones'));
+    devicesItem.classList.toggle('is-waiting', waiting > 0);
+    keyItem.button.querySelector('.nav-item-title').textContent = a ? t('패스키 추가', 'Add a passkey') : t('비밀번호와 패스키', 'Password and passkeys');
+    limit(keyItem, approve ? '' : NEED_APPROVE, a ? t('비밀번호 대신 지문·얼굴 인식이나 화면 잠금으로', 'Fingerprint, face or screen lock instead of the password') : KEY_DESC);
+    limit(pairItem, approve ? '' : NEED_APPROVE);
+    limit(presetItem, canAsk() ? '' : t('‘작업 지시’나 ‘' + APPROVE_NAME + '’ 기기 필요', 'Needs ‘Assign tasks’ or ‘' + APPROVE_NAME + '’'));
+    hostHint.textContent = t('PC의 권한과 설정은 그 PC의 이 PC 설정에서 바꿉니다.', 'A PC’s permission and settings are changed in This PC settings on that PC.') +
+      (approve ? t(' 여기서는 변경을 요청하거나 연결을 끊을 수 있습니다.', ' Here you can ask for a change or disconnect a PC.')
+        : canAsk() ? t(' 여기서는 변경을 요청할 수 있습니다.', ' Here you can ask for a change.') : '');
+    hereMsg.textContent = '';
+    dialog.showModal();
+    // Reopen at the top so the opener stays in view, and take focus without scrolling it away.
+    const scroll = dialog.querySelector('.nav-scroll');
+    if (scroll) scroll.scrollTop = 0;
+    dialog.querySelector('.nav-head button')?.focus({preventScroll: true});
+    const {latestHosts, loadHosts} = window.madangFleet;
+    showHosts(latestHosts() ? null : loadHosts());
+  }
+
+  function mount() {
+    const bar = document.querySelector('#app > .bar');
+    if (!bar || $('nav-open')) return;
+    const b = button('quiet nav-open', t('콘솔 설정', 'Console settings'), 'gear');
+    b.id = 'nav-open';
+    attrs(b, {'aria-haspopup': 'dialog', 'aria-controls': 'nav-settings', title: t('콘솔 설정 · 서버에 바로 저장', 'Console settings · saved on the server at once')});
+    b.querySelector('span').className = 'nav-open-text';
+    const anchor = $('settings') || $('logout');
+    bar.insertBefore(b, anchor || null);
+    b.addEventListener('click', () => open(b));
+    trackBar();
+    // One entry point: the key button stays in the page for app.js but is reached through this menu.
+    document.documentElement.classList.add('nav-ready');
+    // Dialogs opened through the menu try to return focus to the hidden key button; when focus is lost,
+    // put it back on the menu button.
+    for (const id of ['security', 'pair', 'presets', 'mobile']) $(id)?.addEventListener('close', () => setTimeout(() => {
+      const a = document.activeElement;
+      if ((!a || a === document.body) && !document.querySelector('dialog[open]') && !$('app')?.hidden) b.focus();
+    }, 0));
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, {once: true});
+  else mount();
+}

@@ -1,0 +1,750 @@
+// One step at a time for a named room in the rooms sheet: rename, close with undo, reopen and delete.
+function createManage({
+  dom, words, read, roomlist, now, hide, selectRoom, roomsNote, paintRooms, rowOf, expiredInSheet, loadClosed, addClosed,
+  dropClosed, clearClosed
+}) {
+  const { t, create, setText, setAttr, button, sync, whenBack, lastOnly, fold, theRoom } = dom;
+  const { ROOM_NAME_MAX, roomNameOf, isMainName, mainNameTaken, BUSY, manageProblem } = words;
+  const { tally } = read;
+  const { roomInfo, namedRooms, remember, roomClosed, roomReopened, roomRenamed, roomErased, canManage, refreshOpen } = roomlist;
+
+  // ----- managing named rooms: rename, close with undo, closed rooms and reopening -----
+  // GET rooms?state=closed&hostId=&projectId= lists a project's closed named rooms, once per sheet
+  // opening. POST room-manage { action: inspect | close | reopen | rename | delete, job, ... } answers
+  // { ok, job, defaultJob, roomName, state, questions, instructions, waiters, active, revision }.
+  // delete also sends expectedName, revision and expectedState (open | closed), plus force only when
+  // the owner ticked the outstanding-work box; it answers state 'deleted' and has no undo.
+  // The main room (no name) is never managed here, and the server refuses it as well.
+
+  // mode: list | rename | close | delete; phase (close, delete): checking | ready | error; menu: the room
+  // whose actions are shown; pressed: the button whose request is running; back: row to refocus.
+  // from (delete): the state the room was in when deletion started; attempted: a delete whose
+  // answer was lost, so a later ‘gone’ answer means it went through.
+  const reads = lastOnly();
+  const mg = { busy: false, mode: 'list', job: '', name: '', menu: '', phase: '', info: null, undo: null, back: '', pressed: '', from: '', attempted: '' };
+  let mp = null; // parts of the manage step
+  const unsentText = () => (document.getElementById('body')?.value || '').trim();
+
+  function readManage(result, job) {
+    if (result?.ok !== true || result.job !== job) throw new Error('Invalid room answer');
+    return {
+      job,
+      defaultJob: typeof result.defaultJob === 'string' ? result.defaultJob : '',
+      roomName: roomNameOf(result.roomName),
+      state: result.state === 'closed' || result.state === 'deleted' ? result.state : 'open',
+      questions: tally(result.questions), instructions: tally(result.instructions),
+      waiters: tally(result.waiters), active: tally(result.active),
+      revision: typeof result.revision === 'number' && Number.isFinite(result.revision) ? result.revision : null
+    };
+  }
+  async function manageRequest(mine, payload, off) {
+    return readManage(await mine.request('room-manage', payload, off), payload.job);
+  }
+
+  function manageNote(message, tone = 'error') {
+    if (!mp) return;
+    mp.msg.dataset.tone = tone;
+    setText(mp.msg, message);
+  }
+
+  function buildManage() {
+    const box = create('section', 'room-manage');
+    box.hidden = true;
+    box.setAttribute('aria-labelledby', 'fleet-room-manage-title');
+    const title = create('h3', 'room-manage-title');
+    title.id = 'fleet-room-manage-title';
+    title.tabIndex = -1;
+
+    const renameBox = create('div', 'room-rename');
+    const label = create('label', 'field', t('새 이름', 'New name'));
+    label.htmlFor = 'fleet-room-rename';
+    const input = create('input', 'room-name-input');
+    Object.assign(input, { type: 'text', id: 'fleet-room-rename', maxLength: ROOM_NAME_MAX, autocomplete: 'off', spellcheck: false });
+    input.setAttribute('enterkeyhint', 'done');
+    input.setAttribute('aria-describedby', 'fleet-room-rename-hint fleet-room-manage-msg');
+    const hint = create('p', 'hint', t('이름만 바뀌고 대화 기록과 파일은 그대로입니다. 1–' + ROOM_NAME_MAX + '자.',
+      'Only the name changes; messages and files stay. 1–' + ROOM_NAME_MAX + ' characters.'));
+    hint.id = 'fleet-room-rename-hint';
+    renameBox.append(label, input, hint);
+
+    const closeBox = create('div', 'room-close');
+    const facts = create('ul', 'room-facts');
+    const counts = create('ul', 'room-counts');
+    counts.setAttribute('aria-label', t('남은 일', 'Outstanding work'));
+    const warn = create('p', 'room-warn');
+    closeBox.append(facts, counts, warn);
+
+    // Deleting: tick to include outstanding work (only when there is some), then type the room name.
+    const deleteBox = create('div', 'room-delete');
+    const ack = create('label', 'room-delete-ack');
+    const ackBox = create('input');
+    Object.assign(ackBox, { type: 'checkbox', id: 'fleet-room-delete-ack' });
+    const ackText = create('span');
+    ack.append(ackBox, ackText);
+    const typedLabel = create('label', 'field', t('확인을 위해 방 이름을 그대로 입력하세요', 'To confirm, type the room name exactly'));
+    typedLabel.htmlFor = 'fleet-room-delete-name';
+    const expect = create('p', 'room-delete-expect', t('입력할 이름: ', 'Name to type: '));
+    expect.id = 'fleet-room-delete-expect';
+    const expectName = create('strong', 'room-delete-expect-name');
+    expect.append(expectName);
+    const typed = create('input', 'room-name-input room-delete-input');
+    Object.assign(typed, { type: 'text', id: 'fleet-room-delete-name', maxLength: ROOM_NAME_MAX * 2, autocomplete: 'off', spellcheck: false });
+    typed.setAttribute('autocapitalize', 'off');
+    typed.setAttribute('autocorrect', 'off');
+    typed.setAttribute('enterkeyhint', 'done');
+    typed.setAttribute('aria-describedby', 'fleet-room-delete-expect fleet-room-manage-msg');
+    deleteBox.append(ack, typedLabel, expect, typed);
+
+    const msg = create('p', 'form-msg');
+    msg.id = 'fleet-room-manage-msg';
+    msg.setAttribute('role', 'status');
+    msg.setAttribute('aria-live', 'polite');
+
+    const actions = create('div', 'room-manage-actions');
+    const back = button('quiet room-manage-cancel', t('취소', 'Cancel'), () => leaveManage());
+    const recheck = button('room-recheck', t('다시 확인', 'Check again'), () => inspectRoom());
+    const tidy = button('primary room-tidy', '', () => goTidy());
+    const force = button('room-force', t('그래도 닫기', 'Close anyway'), () => submitClose(true));
+    const confirm = button('primary room-confirm', t('방 닫기', 'Close room'), () => submitClose(false));
+    const save = create('button', 'primary room-save', t('이름 저장', 'Save name'));
+    save.type = 'submit';
+    const erase = button('room-delete-confirm', t('영구 삭제', 'Delete permanently'), () => submitDelete());
+    actions.append(back, recheck, tidy, force, confirm, erase, save);
+    box.append(title, renameBox, closeBox, deleteBox, msg, actions);
+    input.addEventListener('input', () => {
+      input.removeAttribute('aria-invalid');
+      if (!mg.busy) manageNote('');
+    });
+    // Repaints only the delete button, so typing never moves focus or rebuilds the step.
+    const armDelete = () => {
+      if (mg.mode !== 'delete') return;
+      erase.dataset.armed = String(deleteArmed());
+    };
+    typed.addEventListener('input', () => {
+      typed.removeAttribute('aria-invalid');
+      armDelete();
+    });
+    // Enter in the name field deletes like the button (the sheet's own submit only knows create and rename).
+    typed.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault();
+      submitDelete();
+    });
+    ackBox.addEventListener('change', () => {
+      ackBox.removeAttribute('aria-invalid');
+      armDelete();
+    });
+    mp = { box, title, renameBox, input, closeBox, facts, counts, warn, msg, back, recheck, tidy, force, confirm, save,
+      deleteBox, ack, ackBox, ackText, expect, expectName, typed, erase };
+    return box;
+  }
+
+  function paintUndo() {
+    const s = now.roomsSheet, u = mg.undo;
+    const on = !!u && mg.mode === 'list';
+    s.undo.hidden = !on;
+    if (!on) return;
+    setText(s.undoText, u.kind === 'close'
+      ? t(theRoom(u.name) + '을 닫았습니다.' + (u.wasCurrent ? ' 기본 방으로 옮겼습니다.' : ''), 'Closed ' + theRoom(u.name) + '.' + (u.wasCurrent ? ' Moved to the main room.' : ''))
+      : t('방 이름을 ‘' + u.name + '’(으)로 바꿨습니다.', 'Renamed the room to ‘' + u.name + '’.'));
+    const going = mg.busy && mg.pressed === 'undo';
+    s.undoBtn.disabled = mg.busy || !!now.opening || !canManage();
+    setAttr(s.undoBtn, 'aria-busy', going ? 'true' : null);
+    setText(s.undoBtn, going ? t('되돌리는 중…', 'Undoing…') : t('되돌리기', 'Undo'));
+    setAttr(s.undoBtn, 'aria-label', u.kind === 'close'
+      ? t('되돌리기 · ' + theRoom(u.name) + ' 다시 열기', 'Undo · reopen ' + theRoom(u.name))
+      : t('되돌리기 · 이름을 ‘' + u.prev + '’(으)로', 'Undo · rename back to ‘' + u.prev + '’'));
+  }
+
+  function paintManage() {
+    if (!mp) return;
+    // Only the rename step owns a submit button; otherwise a hidden, still disabled ‘Save name’ would be the
+    // form's default button and swallow Enter in the new-room field.
+    mp.save.type = mg.mode === 'rename' ? 'submit' : 'button';
+    const on = mg.mode !== 'list';
+    mp.box.hidden = !on;
+    if (!on) return;
+    const rename = mg.mode === 'rename', del = mg.mode === 'delete';
+    const name = mg.name;
+    mp.box.dataset.mode = mg.mode;
+    mp.renameBox.hidden = !rename;
+    mp.closeBox.hidden = rename;
+    mp.deleteBox.hidden = !del;
+    setText(mp.title, rename ? t(theRoom(name) + ' 이름 바꾸기', 'Rename ' + theRoom(name))
+      : del ? t(theRoom(name) + '을 영구 삭제할까요?', 'Delete ' + theRoom(name) + ' permanently?')
+        : t(theRoom(name) + '을 닫을까요?', 'Close ' + theRoom(name) + '?'));
+    mp.input.readOnly = mg.busy;
+    const info = mg.info;
+    const ready = !rename && mg.phase === 'ready' && !!info;
+    const active = ready && info.active > 0;
+    const left = ready ? info.questions + info.instructions + info.waiters : 0;
+    const outstanding = ready && !active && left > 0;
+    const current = now.room?.job === mg.job;
+    const closedNow = del && mg.from === 'closed';
+    if (del) {
+      const facts = [
+        t('되돌릴 수 없습니다. 이 방의 대화 기록, 질문, 지시와 결과가 서버에서 영구히 지워지며 다시 열 수 없습니다.',
+          'This cannot be undone. The room’s messages, questions, instructions and results are erased from the server for good, and it cannot be reopened.'),
+        t('PC의 프로젝트 폴더와 파일은 지우지 않습니다.', 'Project folders and files on the PC are not deleted.'),
+        t('이 브라우저에 써 둔 이 방의 보내지 않은 글도 함께 버려집니다.', 'Unsent text written for this room in this browser is discarded too.')
+      ];
+      if (closedNow) facts.splice(1, 0, t('닫은 방입니다. 삭제하면 ‘닫은 방’ 목록에서도 사라집니다.', 'This room is closed. Deleting it also removes it from the closed rooms.'));
+      if (current) facts.push(t('지금 보는 방입니다. 삭제하면 기본 방으로 옮깁니다.', 'This is the room you are viewing. Deleting it moves you to the main room.'));
+      if (current && unsentText()) facts.push(t('지금 입력창에 보내지 않은 글이 있습니다. 필요하면 먼저 복사해 두세요.',
+        'The message box has unsent text. Copy it first if you need it.'));
+      sync(mp.facts, facts.map(text => ({ key: text, text })), () => create('li'), (li, f) => setText(li, f.text));
+    } else if (!rename) {
+      const facts = [
+        t('대화 기록은 남고 파일은 바뀌지 않습니다.', 'Its messages stay and no files change.'),
+        t('기다리던 에이전트는 대기를 끝냅니다. 언제든 다시 열 수 있습니다.', 'Agents waiting in it stop waiting. You can reopen it any time.')
+      ];
+      if (current) facts.push(t('지금 보는 방입니다. 닫으면 기본 방으로 옮깁니다.', 'This is the room you are viewing. Closing it moves you to the main room.'));
+      if (current && unsentText()) facts.push(t('이 방에 보내지 않은 글이 있습니다. 닫힌 방에는 보낼 수 없으니 필요하면 먼저 복사해 두세요.',
+        'This room has an unsent message. A closed room cannot receive it, so copy it first if you need it.'));
+      sync(mp.facts, facts.map(text => ({ key: text, text })), () => create('li'), (li, f) => setText(li, f.text));
+    }
+    if (!rename) {
+      const rows = ready ? [
+        { key: 'q', n: info.questions, label: t('답하지 않은 질문', 'Unanswered questions') },
+        { key: 'i', n: info.instructions, label: t('끝나지 않은 지시', 'Unfinished instructions') },
+        { key: 'w', n: info.waiters, label: t('대기 중인 에이전트', 'Waiting agents') },
+        ...(info.active ? [{ key: 'a', n: info.active, label: t('PC에서 실행 중인 작업', 'Jobs running on the PC') }] : [])
+      ] : [];
+      sync(mp.counts, rows, () => {
+        const li = create('li');
+        li.append(create('span', 'room-count-label'), create('strong', 'room-count-n'));
+        return li;
+      }, (li, r) => {
+        setText(li.firstChild, r.label);
+        setText(li.lastChild, String(r.n));
+        li.dataset.zero = String(!r.n);
+        li.dataset.kind = r.key;
+      });
+      mp.counts.hidden = !ready;
+      let warn = '';
+      if (active) warn = del
+        ? t('PC에서 이 방의 작업이 실행 중이라 지금은 삭제할 수 없습니다. 작업이 끝난 뒤 다시 확인하세요.',
+          'A PC job of this room is running, so it cannot be deleted now. Check again once the job finishes.')
+        : t('PC에서 이 방의 작업이 실행 중이라 지금은 닫을 수 없습니다. 작업이 끝난 뒤 다시 확인하세요.',
+          'A PC job of this room is running, so it cannot be closed now. Check again once the job finishes.');
+      else if (outstanding) warn = del
+        ? t('남은 일 ' + left + '건이 정리되지 않은 채 함께 지워집니다. 삭제하려면 아래 확인란을 체크하세요.' + (closedNow ? '' : ' 먼저 방에서 정리할 수도 있습니다.'),
+          left + (left === 1 ? ' outstanding item is' : ' outstanding items are') + ' erased unresolved. Tick the box below to delete anyway.' + (closedNow ? '' : ' You can also settle them in the room first.'))
+        : t('‘그래도 닫기’는 남은 질문·지시·대기를 끝난 것으로 처리합니다. 이미 PC에서 실행 중인 프로그램은 멈추지 않습니다.',
+          '‘Close anyway’ ends the outstanding questions, instructions and waits. A program already running on the PC is not stopped.');
+      setText(mp.warn, warn);
+      mp.warn.hidden = !warn;
+      mp.warn.dataset.tone = active ? 'block' : 'caution';
+    }
+    if (del) {
+      // The box appears only with outstanding work and is cleared whenever the counts are read again.
+      mp.ack.hidden = !outstanding;
+      mp.ackBox.disabled = mg.busy;
+      setText(mp.ackText, t('남은 일 ' + left + '건도 정리하지 않고 함께 영구 삭제합니다', 'Also erase the ' + left + ' outstanding ' + (left === 1 ? 'item' : 'items') + ' for good, unresolved'));
+      const typing = ready && !active;
+      mp.typed.disabled = !typing;
+      mp.typed.readOnly = mg.busy;
+      setText(mp.expectName, name);
+      mp.expect.hidden = !typing;
+    }
+    const deleting = del && mg.busy && mg.pressed === 'delete';
+    mp.erase.hidden = !del || !(ready && !active);
+    mp.erase.disabled = mg.busy;
+    mp.erase.dataset.armed = String(del && deleteArmed());
+    setAttr(mp.erase, 'aria-busy', deleting ? 'true' : null);
+    setText(mp.erase, deleting ? t('삭제하는 중…', 'Deleting…') : t('영구 삭제', 'Delete permanently'));
+    const closing = mg.busy && (mg.pressed === 'confirm' || mg.pressed === 'force');
+    mp.back.disabled = mg.busy;
+    mp.save.hidden = !rename;
+    mp.save.disabled = mg.busy;
+    setAttr(mp.save, 'aria-busy', rename && mg.busy ? 'true' : null);
+    setText(mp.save, rename && mg.busy ? t('저장 중…', 'Saving…') : t('이름 저장', 'Save name'));
+    mp.recheck.hidden = rename || !(mg.phase === 'error' || active);
+    mp.recheck.disabled = mg.busy || mg.phase === 'checking';
+    // A closed room cannot be opened to tidy up; deleting it is the only step offered.
+    mp.tidy.hidden = rename || closedNow || !(outstanding || active);
+    mp.tidy.disabled = mg.busy;
+    setText(mp.tidy, current ? t('방으로 돌아가 정리', 'Back to the room to tidy up') : t('방으로 가서 정리', 'Go to the room to tidy up'));
+    mp.force.hidden = del || !outstanding;
+    mp.force.disabled = mg.busy;
+    setAttr(mp.force, 'aria-busy', closing && mg.pressed === 'force' ? 'true' : null);
+    setText(mp.force, closing && mg.pressed === 'force' ? t('닫는 중…', 'Closing…') : t('그래도 닫기', 'Close anyway'));
+    mp.confirm.hidden = del || !(ready && !active && !outstanding);
+    mp.confirm.disabled = mg.busy;
+    setAttr(mp.confirm, 'aria-busy', closing && mg.pressed === 'confirm' ? 'true' : null);
+    setText(mp.confirm, closing && mg.pressed === 'confirm' ? t('닫는 중…', 'Closing…') : t('방 닫기', 'Close room'));
+  }
+
+  function resetManage() {
+    reads.drop();
+    Object.assign(mg, { busy: false, mode: 'list', job: '', name: '', menu: '', phase: '', info: null, undo: null, back: '', pressed: '', from: '', attempted: '' });
+    clearClosed();
+    if (mp) {
+      mp.input.value = '';
+      mp.input.removeAttribute('aria-invalid');
+      clearDelete();
+      manageNote('');
+    }
+  }
+  function clearDelete() {
+    mp.typed.value = '';
+    mp.typed.removeAttribute('aria-invalid');
+    mp.ackBox.checked = false;
+    mp.ackBox.removeAttribute('aria-invalid');
+  }
+  // The typed name matches the shown one (spaces at the ends and runs of spaces do not count).
+  const typedName = () => mp ? mp.typed.value.normalize('NFC').trim().replace(/\s+/g, ' ') : '';
+  function deleteArmed() {
+    const info = mg.info;
+    if (!mp || mg.mode !== 'delete' || mg.phase !== 'ready' || !info || info.active > 0) return false;
+    const left = info.questions + info.instructions + info.waiters;
+    return typedName() === mg.name.normalize('NFC') && (!left || mp.ackBox.checked);
+  }
+
+  function closeMenu() {
+    mg.menu = '';
+    paintRooms();
+  }
+  // A menu for a room that has gone (closed elsewhere) folds away.
+  function foldMenu(named) {
+    if (mg.menu && !named.some(r => r.job === mg.menu)) mg.menu = '';
+  }
+  function toggleMenu(item) {
+    if (mg.busy || now.opening || item.isDefault || !canManage()) return;
+    mg.menu = mg.menu === item.job ? '' : item.job;
+    paintRooms();
+    if (mg.menu) rowOf(item.job)?.parts.rename.focus();
+  }
+
+  function enterManage(mode, item) {
+    if (!now.roomsAt || mg.busy || now.opening || item.isDefault || !item.job || !canManage()) return false;
+    reads.drop();
+    Object.assign(mg, { mode, job: item.job, name: item.name, menu: '', phase: '', info: null, back: item.job, pressed: '', from: '', attempted: '' });
+    roomsNote('', 'ok');
+    clearDelete();
+    manageNote('');
+    return true;
+  }
+  // from: 'open' (the row's ‘more’ menu) or 'closed' (the closed rooms list). Never the main room.
+  function startDelete(item, from) {
+    if (!enterManage('delete', item)) return;
+    mg.from = from === 'closed' ? 'closed' : 'open';
+    paintRooms();
+    mp.title.focus({ preventScroll: true });
+    inspectRoom();
+  }
+  function startRename(item) {
+    if (!enterManage('rename', item)) return;
+    mp.input.value = item.name;
+    mp.input.removeAttribute('aria-invalid');
+    paintRooms();
+    mp.input.focus();
+    mp.input.select();
+  }
+  function startClose(item) {
+    if (!enterManage('close', item)) return;
+    paintRooms();
+    mp.title.focus({ preventScroll: true });
+    inspectRoom();
+  }
+  // Back to the list, focus on the row the step came from (or the first row if it has gone).
+  function leaveManage(focusJob = mg.back, back = whenBack()) {
+    if (mg.busy || mg.mode === 'list') return;
+    reads.drop();
+    Object.assign(mg, { mode: 'list', job: '', name: '', phase: '', info: null, pressed: '', from: '', attempted: '' });
+    mp.input.value = '';
+    mp.input.removeAttribute('aria-invalid');
+    clearDelete();
+    manageNote('');
+    paintRooms();
+    const row = focusJob && rowOf(focusJob);
+    // A step started from the closed rooms list goes back to that row's delete button.
+    const closedRow = focusJob && !row && Array.from(now.roomsSheet.closed.list.children).find(li => li.item?.job === focusJob);
+    back(row && !row.parts.more.hidden ? row.parts.more
+      : closedRow && !closedRow.closest('[hidden]') && !closedRow.parts.remove.hidden ? closedRow.parts.remove
+        : firstRoom(), false);
+  }
+  const firstRoom = () => now.roomsSheet.list.querySelector('button');
+
+  // Reads the outstanding work and the revision the close must quote. lead: why it is asked again.
+  async function inspectRoom(lead = '') {
+    if (!now.ctx || (mg.mode !== 'close' && mg.mode !== 'delete') || mg.busy) return;
+    const mine = now.ctx, job = mg.job, del = mg.mode === 'delete', back = whenBack();
+    mg.phase = 'checking';
+    mg.info = null;
+    // Counts read again need a fresh decision: the outstanding-work box starts unticked.
+    if (del) mp.ackBox.checked = false;
+    manageNote((lead ? lead + ' ' : '') + t('남은 일을 확인하는 중…', 'Checking outstanding work…'), lead ? 'error' : 'ok');
+    paintRooms();
+    try {
+      const info = await reads.ask(off => manageRequest(mine, { action: 'inspect', job }, off));
+      if (!info) return;
+      if (del && info.state === 'deleted') {
+        forgetDeleted(mine, job, info.defaultJob);
+        leaveManage(job, back);
+        roomsNote(t('이 방은 이미 삭제됐습니다.', 'This room is already deleted.'), 'ok');
+        return;
+      }
+      if (del) {
+        // Closed or reopened elsewhere meanwhile: delete it as it is now, and say so.
+        if (info.state !== mg.from) {
+          lead = (lead ? lead + ' ' : '') + (info.state === 'closed'
+            ? t('그사이 이 방이 닫혔습니다.', 'This room was closed meanwhile.')
+            : t('그사이 이 방이 다시 열렸습니다.', 'This room was reopened meanwhile.'));
+          mg.from = info.state;
+          if (info.state === 'closed') roomClosed(job);
+          refreshOpen(mine);
+          loadClosed(true);
+        }
+      } else if (info.state === 'closed') {
+        roomClosed(job);
+        refreshOpen(mine);
+        leaveManage(job, back);
+        roomsNote(t('이 방은 이미 닫혀 있습니다.', 'This room is already closed.'), 'ok');
+        loadClosed(true);
+        return;
+      }
+      mg.info = info;
+      mg.phase = 'ready';
+      if (info.roomName) mg.name = info.roomName;
+      const left = info.questions + info.instructions + info.waiters;
+      manageNote((lead ? lead + ' ' : '') + (info.active
+        ? del ? t('PC에서 실행 중인 작업이 있어 지금은 삭제할 수 없습니다.', 'A PC job is running, so it cannot be deleted now.')
+          : t('PC에서 실행 중인 작업이 있어 지금은 닫을 수 없습니다.', 'A PC job is running, so it cannot be closed now.')
+        : left ? t('남은 일이 ' + left + '건 있습니다.', left + (left === 1 ? ' item is' : ' items are') + ' outstanding.')
+          : t('남은 일이 없습니다.', 'Nothing is outstanding.')), lead || info.active ? 'error' : 'ok');
+    } catch (err) {
+      if (err?.status === 401) return expiredInSheet(mine);
+      if (err?.code === 'room_unavailable' || err?.code === 'room_default') {
+        // After a delete whose answer was lost, a room that is gone was deleted by that request.
+        const wentThrough = del && err.code === 'room_unavailable' && mg.attempted === job;
+        const gone = mg.name;
+        if (wentThrough) forgetDeleted(mine, job, '');
+        else refreshOpen(mine);
+        leaveManage(job, back);
+        roomsNote(wentThrough ? t(theRoom(gone) + '은 삭제됐습니다.', 'Room ‘' + gone + '’ was deleted.') : manageProblem(err, del ? 'delete' : 'inspect'), wentThrough ? 'ok' : 'error');
+        if (!wentThrough) loadClosed(true);
+        return;
+      }
+      mg.phase = 'error';
+      manageNote(manageProblem(err, 'inspect'));
+    }
+    paintRooms();
+    const info = mg.info;
+    const left = info ? info.questions + info.instructions + info.waiters : 0;
+    back(mg.phase === 'error' ? mp.recheck
+      : del ? (info.active ? mp.recheck : left ? mp.ackBox : mp.typed)
+        : info.active || left ? mp.tidy : mp.confirm, false);
+  }
+
+  async function submitClose(force) {
+    const info = mg.info;
+    if (!now.ctx || !now.roomsAt || mg.mode !== 'close' || mg.busy || now.opening || mg.phase !== 'ready' || !info || info.active > 0) return;
+    if (!force && info.questions + info.instructions + info.waiters > 0) return;
+    const mine = now.ctx, at = now.roomsAt, job = mg.job, name = mg.name;
+    const current = now.room?.job === job, back = whenBack();
+    // A send in flight in this room would land in a closed room; let it finish first.
+    if (current && mine.blocked()) return manageNote(BUSY);
+    mg.busy = true;
+    mg.pressed = force ? 'force' : 'confirm';
+    manageNote(t(theRoom(name) + '을 닫는 중…', 'Closing ' + theRoom(name) + '…'), 'ok');
+    paintRooms();
+    const payload = { action: 'close', job, revision: info.revision, expectedName: name };
+    if (force) payload.force = true;
+    let result = null, error = null;
+    try {
+      result = await manageRequest(mine, payload);
+    } catch (err) {
+      error = err;
+    }
+    if (now.ctx !== mine) return;
+    const live = settled(at);
+    if (result) {
+      roomClosed(job);
+      // The room on screen is gone: show the main room right away.
+      let moved = false;
+      if (current && result.defaultJob && now.room?.job === job) {
+        remember(result.defaultJob, at.host.id, at.project.id, '');
+        moved = mine.open(result.defaultJob) === true;
+      }
+      if (!moved) refreshOpen(mine);
+      mine.tell(t(theRoom(name) + '을 닫았습니다.', 'Closed ' + theRoom(name) + '.'));
+      if (!live) return;
+      Object.assign(mg, { mode: 'list', job: '', name: '', phase: '', info: null, undo: { kind: 'close', job, name, wasCurrent: current } });
+      manageNote('');
+      addClosed(job, name);
+      paintRooms();
+      back(now.roomsSheet.undoBtn, false);
+      return;
+    }
+    if (error?.status === 401) return expiredInSheet(mine);
+    const message = manageProblem(error, 'close');
+    if (!live) return mine.tell(message);
+    const code = error?.code;
+    if (code === 'room_changed' || code === 'room_pending' || code === 'room_active') return inspectRoom(message);
+    if (code === 'room_unavailable' || code === 'room_default') {
+      refreshOpen(mine);
+      leaveManage(job, back);
+      roomsNote(message);
+      loadClosed(true);
+      return;
+    }
+    manageNote(message);
+    paintRooms();
+    back(force ? mp.force : mp.confirm, false);
+  }
+  // A change was answered: the next one may be made. Whether the sheet it was made in is still open; it stays on that step meanwhile.
+  function settled(at) {
+    if (now.roomsAt !== at) return false;
+    mg.busy = false;
+    mg.pressed = '';
+    return now.roomsSheet.dialog.open;
+  }
+
+  // Forgets a deleted room for good, here and in app.js (lists, labels, undo, drafts); the room on
+  // screen moves to its project's main room. Returns whether the view moved.
+  function forgetDeleted(mine, job, defaultJob, at = now.roomsAt) {
+    let fallback = defaultJob;
+    if (!fallback && at) for (const [j, r] of roomInfo) if (r.hostId === at.host.id && r.projectId === at.project.id && !r.roomName) fallback = j;
+    roomErased(job);
+    dropClosed(job);
+    if (mg.undo?.job === job) mg.undo = null;
+    if (mg.menu === job) mg.menu = '';
+    if (fallback && at) remember(fallback, at.host.id, at.project.id, '');
+    let moved = false;
+    try {
+      // app.js knows best whether the room is on screen (its snapshot may not have reached here yet).
+      moved = mine.roomDeleted(job, fallback) === true;
+    } catch { refreshOpen(mine); }
+    return moved;
+  }
+
+  // Permanent: needs fresh counts, the exact room name typed, and the box ticked when work is left.
+  async function submitDelete() {
+    const info = mg.info;
+    if (!now.ctx || !now.roomsAt || mg.mode !== 'delete' || mg.busy || now.opening || mg.phase !== 'ready' || !info || info.active > 0 || !canManage()) return;
+    const left = info.questions + info.instructions + info.waiters;
+    if (typedName() !== mg.name.normalize('NFC')) {
+      mp.typed.setAttribute('aria-invalid', 'true');
+      manageNote(mp.typed.value.trim()
+        ? t('입력한 이름이 방 이름 ‘' + mg.name + '’와(과) 다릅니다.', 'The name you typed does not match ‘' + mg.name + '’.')
+        : t('삭제하려면 방 이름 ‘' + mg.name + '’을(를) 입력하세요.', 'Type the room name ‘' + mg.name + '’ to delete it.'));
+      mp.typed.focus();
+      return;
+    }
+    if (left && !mp.ackBox.checked) {
+      mp.ackBox.setAttribute('aria-invalid', 'true');
+      manageNote(t('남은 일 ' + left + '건도 함께 지운다는 확인란을 체크하세요.',
+        'Tick the box to erase the ' + left + ' outstanding ' + (left === 1 ? 'item' : 'items') + ' as well.'));
+      mp.ackBox.focus();
+      return;
+    }
+    const mine = now.ctx, at = now.roomsAt, job = mg.job, name = mg.name, from = mg.from === 'closed' ? 'closed' : 'open', back = whenBack();
+    // A send in flight (or awaiting its retry) could land in the deleted room; let it finish first.
+    if (mine.blocked()) return manageNote(BUSY);
+    mg.busy = true;
+    mg.pressed = 'delete';
+    manageNote(t(theRoom(name) + '을 삭제하는 중…', 'Deleting ' + theRoom(name) + '…'), 'ok');
+    paintRooms();
+    const payload = { action: 'delete', job, expectedName: name, revision: info.revision, expectedState: from };
+    // force only with outstanding work the owner explicitly agreed to erase.
+    if (left) payload.force = true;
+    let result = null, error = null;
+    try {
+      result = await manageRequest(mine, payload);
+      if (result.state !== 'deleted') {
+        result = null;
+        error = new Error('Room not deleted');
+      }
+    } catch (err) {
+      error = err;
+    }
+    if (now.ctx !== mine) return;
+    const live = settled(at);
+    const done = t(theRoom(name) + '을 영구 삭제했습니다.', 'Deleted ' + theRoom(name) + ' permanently.');
+    if (result) {
+      const moved = forgetDeleted(mine, job, result.defaultJob, at);
+      const note = done + (moved ? t(' 기본 방으로 옮겼습니다.', ' Moved to the main room.') : '');
+      mine.tell(note);
+      if (!live) return;
+      Object.assign(mg, { mode: 'list', job: '', name: '', phase: '', info: null, back: '', from: '', attempted: '' });
+      clearDelete();
+      manageNote('');
+      roomsNote(note, 'ok');
+      paintRooms();
+      back(firstRoom(), false);
+      return;
+    }
+    if (error?.status === 401) return expiredInSheet(mine);
+    const code = typeof error?.code === 'string' ? error.code : '';
+    // No clear refusal (network, timeout, server error, odd answer): the delete may have gone
+    // through. Never resend blindly; ‘Check again’ reads the room first.
+    const status = error?.status;
+    const uncertain = !(status >= 400 && status < 500 && status !== 408);
+    const message = manageProblem(error, 'delete');
+    if (!live) return mine.tell(message);
+    if (code === 'room_changed' || code === 'room_pending' || code === 'room_active') {
+      mg.attempted = '';
+      return inspectRoom(message);
+    }
+    if (code === 'room_unavailable' || code === 'room_default') {
+      const wentThrough = code === 'room_unavailable' && mg.attempted === job;
+      if (wentThrough) forgetDeleted(mine, job, '', at);
+      else refreshOpen(mine);
+      leaveManage(job, back);
+      roomsNote(wentThrough ? done : message, wentThrough ? 'ok' : 'error');
+      if (!wentThrough) loadClosed(true);
+      return;
+    }
+    if (uncertain) {
+      mg.attempted = job;
+      mg.phase = 'error';
+      mg.info = null;
+    }
+    manageNote(message);
+    paintRooms();
+    back(uncertain ? mp.recheck : mp.erase, false);
+  }
+
+  // Leaves the sheet for the room so its questions and instructions can be settled first.
+  function goTidy() {
+    if (!now.ctx || mg.busy || (mg.mode !== 'close' && mg.mode !== 'delete') || mg.from === 'closed' || !now.roomsAt) return;
+    const { job } = mg;
+    if (now.room?.job === job) {
+      now.roomsSheet.opener = null;
+      now.roomsSheet.dialog.close();
+      hide(false);
+      now.ctx.tell(t('남은 질문과 지시를 정리한 뒤 다시 닫으세요.', 'Settle the outstanding questions and instructions, then close the room again.'));
+      document.getElementById('body')?.focus({ preventScroll: true });
+      return;
+    }
+    const problem = selectRoom(job);
+    if (problem) manageNote(problem);
+  }
+
+  async function reopenRoom(item, fromUndo = false, goBack = false) {
+    if (!now.ctx || !now.roomsAt || mg.busy || now.opening || !canManage()) return;
+    const mine = now.ctx, at = now.roomsAt, { picks } = mine, back = whenBack();
+    mg.busy = true;
+    mg.pressed = fromUndo ? 'undo' : 'reopen\u0000' + item.job;
+    roomsNote(t(theRoom(item.name) + '을 다시 여는 중…', 'Reopening ' + theRoom(item.name) + '…'), 'ok');
+    paintRooms();
+    let result = null, error = null;
+    try {
+      result = await manageRequest(mine, { action: 'reopen', job: item.job, expectedName: item.name });
+    } catch (err) {
+      error = err;
+    }
+    if (now.ctx !== mine) return;
+    const live = settled(at);
+    if (result) {
+      const name = result.roomName || item.name;
+      roomReopened(item.job, at, name);
+      dropClosed(item.job);
+      // Undoing the close of the room on screen goes back to it.
+      const moved = goBack && mine.picks === picks && !mine.blocked() && mine.open(item.job) === true;
+      if (!moved) refreshOpen(mine);
+      const done = t(theRoom(name) + '을 다시 열었습니다.', 'Reopened ' + theRoom(name) + '.');
+      if (!live) return mine.tell(done);
+      mg.undo = null;
+      roomsNote(done + (moved ? t(' 그 방으로 돌아왔습니다.', ' You are back in it.') : ''), 'ok');
+      paintRooms();
+      back(rowOf(item.job)?.parts.b || firstRoom(), false);
+      return;
+    }
+    if (error?.status === 401) return expiredInSheet(mine);
+    const message = manageProblem(error, 'reopen');
+    if (!live) return mine.tell(message);
+    if (error?.code === 'room_unavailable') {
+      if (fromUndo) mg.undo = null;
+      refreshOpen(mine);
+      loadClosed(true);
+    }
+    roomsNote(message);
+    paintRooms();
+    const retry = fromUndo ? now.roomsSheet.undoBtn
+      : Array.from(now.roomsSheet.closed.list.children).find(li => li.item?.job === item.job)?.parts.reopen;
+    back(retry && !retry.closest('[hidden]') ? retry : firstRoom(), false);
+  }
+
+  function submitRename() {
+    if (!now.ctx || !now.roomsAt || mg.mode !== 'rename' || mg.busy || now.opening) return;
+    const { host, project } = now.roomsAt;
+    const name = roomNameOf(mp.input.value);
+    const invalid = message => {
+      mp.input.setAttribute('aria-invalid', 'true');
+      manageNote(message);
+      mp.input.focus();
+    };
+    if (!name) return invalid(t('새 이름을 입력하세요.', 'Enter a new name.'));
+    if (mp.input.value.trim().replace(/\s+/g, ' ').length > ROOM_NAME_MAX) return invalid(t('방 이름은 ' + ROOM_NAME_MAX + '자까지 쓸 수 있습니다.', 'Room names can be up to ' + ROOM_NAME_MAX + ' characters.'));
+    if (name === mg.name) return invalid(t('지금 이름과 같습니다. 다른 이름을 쓰거나 취소하세요.', 'This is the current name. Use another name or cancel.'));
+    if (isMainName(name)) return invalid(mainNameTaken());
+    const same = namedRooms(host.id, project.id).find(r => r.job !== mg.job && fold(r.name) === fold(name));
+    if (same) return invalid(t(theRoom(same.name) + '이 이미 있습니다. 다른 이름을 쓰세요.', 'Room ‘' + same.name + '’ already exists. Use another name.'));
+    renameRoom(mg.job, mg.name, name, false);
+  }
+
+  async function renameRoom(job, from, to, fromUndo) {
+    if (!now.ctx || !now.roomsAt || mg.busy || now.opening) return;
+    const mine = now.ctx, at = now.roomsAt, back = whenBack();
+    mg.busy = true;
+    mg.pressed = fromUndo ? 'undo' : 'save';
+    (fromUndo ? roomsNote : manageNote)(t('이름을 바꾸는 중…', 'Renaming…'), 'ok');
+    paintRooms();
+    let result = null, error = null;
+    try {
+      result = await manageRequest(mine, { action: 'rename', job, name: to, expectedName: from });
+    } catch (err) {
+      error = err;
+    }
+    if (now.ctx !== mine) return;
+    const live = settled(at);
+    if (result) {
+      const name = result.roomName || to;
+      roomRenamed(job, at, name);
+      refreshOpen(mine);
+      mine.changed();
+      if (!live) return mine.tell(t('방 이름을 ‘' + name + '’(으)로 바꿨습니다.', 'Renamed the room to ‘' + name + '’.'));
+      Object.assign(mg, { mode: 'list', job: '', name: '', phase: '', info: null, undo: fromUndo ? null : { kind: 'rename', job, name, prev: from } });
+      mp.input.value = '';
+      manageNote('');
+      roomsNote(fromUndo ? t('이름을 ‘' + name + '’(으)로 되돌렸습니다.', 'Renamed back to ‘' + name + '’.') : '', 'ok');
+      paintRooms();
+      back(fromUndo ? rowOf(job)?.parts.more : now.roomsSheet.undoBtn, false);
+      return;
+    }
+    if (error?.status === 401) return expiredInSheet(mine);
+    const message = manageProblem(error, 'rename');
+    if (!live) return mine.tell(message);
+    const code = error?.code;
+    if (fromUndo || code === 'room_changed' || code === 'room_unavailable' || code === 'room_default') {
+      // The name on the server is no longer the one shown; start again from the fresh list.
+      if (code === 'room_changed' || code === 'room_unavailable') {
+        mg.undo = null;
+        refreshOpen(mine);
+      }
+      if (mg.mode !== 'list') leaveManage(job, back);
+      roomsNote(message);
+      paintRooms();
+      if (fromUndo && !now.roomsSheet.undo.hidden) back(now.roomsSheet.undoBtn, false);
+      return;
+    }
+    if (code === 'room_name_taken') mp.input.setAttribute('aria-invalid', 'true');
+    manageNote(message);
+    paintRooms();
+    back(mp.input, false);
+  }
+
+  function undoLast() {
+    const u = mg.undo;
+    if (!u || mg.busy || now.opening) return;
+    if (u.kind === 'close') reopenRoom({ job: u.job, name: u.name }, true, u.wasCurrent);
+    else renameRoom(u.job, u.name, u.prev, true);
+  }
+
+  return {
+    mg, build: buildManage, paintUndo, paint: paintManage, clear: resetManage, closeMenu, foldMenu, toggleMenu, startDelete,
+    startRename, startClose, leaveManage, reopenRoom, submitRename, undoLast
+  };
+}

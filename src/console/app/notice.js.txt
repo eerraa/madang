@@ -1,0 +1,48 @@
+// What the page says to the owner: the status line at the top, and the question before something that cannot be taken back.
+function createNotice({ dom }) {
+  const { $, t, setText } = dom;
+  const status = $('status');
+
+  let noticeTimer;
+  const told = () => status.textContent;
+  function tell(value) {
+    clearTimeout(noticeTimer);
+    setText(status, value);
+    if (value) noticeTimer = setTimeout(() => setText(status, ''), 5200);
+  }
+
+  // An accessible in-app confirmation (index.html #app-confirm) instead of the browser's confirm().
+  // Resolves true only for the confirm button; Esc, Cancel or closing resolve false.
+  const confirmBox = $('app-confirm');
+  let confirmDone = null;
+  function confirmAction({ title, where, quote, text, ok, danger }) {
+    if (!confirmBox || typeof confirmBox.showModal !== 'function') return Promise.resolve(window.confirm([where, quote, text].filter(Boolean).join('\n\n')));
+    confirmDone?.(false);
+    setText($('app-confirm-title'), title);
+    setText($('app-confirm-where'), where || '');
+    setText($('app-confirm-quote'), quote || '');
+    $('app-confirm-quote').hidden = !quote;
+    setText($('app-confirm-text'), text || '');
+    const yes = $('app-confirm-ok');
+    setText(yes, ok || t('확인', 'Confirm'));
+    yes.dataset.tone = danger ? 'danger' : '';
+    const back = document.activeElement;
+    return new Promise(resolve => {
+      confirmDone = value => {
+        confirmDone = null;
+        if (confirmBox.open) confirmBox.close();
+        if (back instanceof HTMLElement && back.isConnected && !back.closest('[hidden]')) back.focus({ preventScroll: true });
+        resolve(value);
+      };
+      confirmBox.showModal();
+      $('app-confirm-cancel').focus();
+    });
+  }
+  $('app-confirm-ok')?.addEventListener('click', () => confirmDone?.(true));
+  $('app-confirm-cancel')?.addEventListener('click', () => confirmDone?.(false));
+  // This event comes a little after closing, when the next question may already be open.
+  confirmBox?.addEventListener('close', () => { if (!confirmBox.open) confirmDone?.(false); });
+  confirmBox?.addEventListener('click', event => { if (event.target === confirmBox) confirmDone?.(false); });
+
+  return { told, tell, confirmAction };
+}

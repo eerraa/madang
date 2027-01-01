@@ -1,0 +1,178 @@
+// What waits for the owner in every open room, and the way there.
+function createInbox({ dom, words, people, now, fleet, isPutAway, goRoom, stillSending, paintTitle, showTasks, openTask, refresh }) {
+  const { $, t, create, setText, preview, sync, button } = dom;
+  const { OWNER, ME, DOT_AGENT, INBOX_NAME } = words;
+  const { who, textOf } = people;
+  const rooms = $('rooms'), questions = $('questions');
+
+  // Five kinds, from GET rooms.
+  const tally = v => Number.isSafeInteger(v) && v > 0 ? Math.min(v, 9999) : 0;
+  const INBOX_KINDS = [
+    ['questions', t('질문', 'Questions'), t('질문 ', 'questions ')],
+    ['approvals', t('승인 대기', 'Approvals'), t('승인 ', 'approvals ')],
+    ['accepts', t('수락 대기', 'To accept'), t('수락 ', 'to accept ')],
+    ['uncertain', t('확인 필요', 'Unconfirmed'), t('확인 ', 'unconfirmed ')],
+    ['stopped', t('시작 안 됨', 'Not started'), t('시작 안 됨 ', 'not started ')]
+  ];
+  function attentionOf(r) {
+    const counts = {
+      questions: Array.isArray(r?.questions) ? r.questions.length : 0,
+      approvals: tally(r?.pendingApprovals), accepts: tally(r?.pendingAccepts), uncertain: tally(r?.uncertainTasks),
+      // Requests that ended before they started, until they are sent again or put away.
+      stopped: Array.isArray(r?.stoppedRequests) ? r.stoppedRequests.filter(id => !isPutAway(id)).length : 0
+    };
+    counts.total = INBOX_KINDS.reduce((n, [k]) => n + counts[k], 0);
+    return counts;
+  }
+  function labelRooms() {
+    const names = new Set(), duplicates = new Set();
+    for (const option of rooms.options) {
+      const name = fleet.label(option.value, false);
+      if (names.has(name)) duplicates.add(name);
+      names.add(name);
+    }
+    for (const option of rooms.options) {
+      if (!option.value) continue;
+      const r = now.roomList.find(x => x.job === option.value);
+      const a = attentionOf(r);
+      const extra = INBOX_KINDS.filter(([k]) => a[k]).map(([k, , short]) => short + a[k]).join(' · ');
+      const short = fleet.label(option.value, false), full = fleet.label(option.value);
+      const suffix = extra ? ' · ' + extra : '';
+      setText(option, (duplicates.has(short) ? full : short) + suffix);
+      option.title = full;
+      option.setAttribute('aria-label', full + suffix);
+    }
+    paintTitle();
+  }
+
+  const inbox = $('inbox'), inboxRooms = $('inbox-rooms'), inboxToggle = $('inbox-toggle');
+  const inboxCount = $('inbox-count'), inboxTotal = $('inbox-total'), inboxEmpty = $('inbox-empty'), inboxHide = $('inbox-hide');
+  // Shown while something waits, or after the owner opened it from the top bar.
+  let inboxPinned = false;
+  // Where to go once a room picked from the inbox is on screen: 'approvals' or 'tasks'.
+  let arrival = null;
+  function paintInbox() {
+    if (!inbox) return;
+    const rows = now.roomList.map(r => ({ job: r.job, ...attentionOf(r) })).filter(r => r.total);
+    const total = rows.reduce((n, r) => n + r.total, 0);
+    sync(inboxRooms, rows, r => r.job, makeInboxRoom, updateInboxRoom);
+    inboxEmpty.hidden = !!rows.length;
+    setText(inboxEmpty, now.listed ? t('모든 방에서 기다리는 일이 없습니다.', 'Nothing is waiting in any room.') : t('받은 일을 확인하는 중…', 'Checking the inbox…'));
+    setText(inboxTotal, total ? t('모든 방 · ' + total + '건', total + (total === 1 ? ' item' : ' items') + ' · all rooms') : '');
+    const questionsOpen = !!questions.childElementCount && questions.firstElementChild?.tagName === 'BUTTON';
+    $('questions-title').hidden = !questionsOpen;
+    questions.hidden = !questionsOpen;
+    inbox.hidden = !total && !inboxPinned;
+    inboxHide.hidden = !!total || !inboxPinned;
+    if (inboxToggle) {
+      inboxToggle.hidden = !now.csrf;
+      inboxToggle.dataset.count = String(total);
+      inboxToggle.setAttribute('aria-expanded', String(!inbox.hidden));
+      setText(inboxCount, total ? (total > 99 ? '99+' : String(total)) : '');
+      inboxCount.hidden = !total;
+      const label = total ? t(INBOX_NAME + ' ' + total + '건', INBOX_NAME + ', ' + total + (total === 1 ? ' item' : ' items'))
+        : now.listed ? t(INBOX_NAME + ' · 없음', INBOX_NAME + ', nothing waiting') : INBOX_NAME;
+      inboxToggle.setAttribute('aria-label', label);
+      inboxToggle.title = label + t(' · 모든 방의 질문, 승인, 수락, 확인 필요 작업, 시작 안 된 지시', ' · questions, approvals, results to accept, unconfirmed tasks and requests that did not start, in every room');
+    }
+  }
+  function makeInboxRoom() {
+    const li = create('li'), name = create('span'), chips = create('div'), open = create('button');
+    li.className = 'inbox-room';
+    name.className = 'inbox-room-name';
+    chips.className = 'inbox-chips';
+    chips.setAttribute('role', 'group');
+    open.type = 'button';
+    open.className = 'small inbox-open';
+    open.textContent = t('방 열기', 'Open room');
+    open.addEventListener('click', () => goInbox(li.dataset.key, ''));
+    li.append(name, chips, open);
+    li.parts = { name, chips, open };
+    return li;
+  }
+  function updateInboxRoom(li, r) {
+    const p = li.parts, label = fleet.label(r.job);
+    setText(p.name, label);
+    p.chips.setAttribute('aria-label', t(label + '에서 기다리는 일', 'Waiting in ' + label));
+    p.open.setAttribute('aria-label', t('방 열기 · ', 'Open room · ') + label);
+    p.open.setAttribute('aria-current', String(r.job === now.job));
+    const kinds = INBOX_KINDS.filter(([k]) => r[k]);
+    sync(p.chips, kinds, ([k]) => k, () => {
+      const b = create('button');
+      b.type = 'button';
+      b.className = 'inbox-chip';
+      b.addEventListener('click', () => goInbox(li.dataset.key, b.dataset.kind));
+      return b;
+    }, (b, [k, name]) => {
+      b.dataset.kind = k;
+      setText(b, name + ' ' + r[k]);
+      b.setAttribute('aria-label', t(label + ' · ' + name + ' ' + r[k] + '건으로 이동', 'Go to ' + name.toLowerCase() + ' (' + r[k] + ') in ' + label));
+    });
+  }
+  // One click from any room to the place in that room where the waiting item is handled.
+  function goInbox(next, kind, asked = '') {
+    if (stillSending()) return;
+    const r = now.roomList.find(x => x.job === next), here = next === now.job;
+    window.madangHistory?.hide?.();
+    fleet.hide(false);
+    const question = asked || kind === 'questions' && r?.questions[0]?.id;
+    arrival = kind === 'approvals' ? { job: next, to: 'approvals' } : ['accepts', 'uncertain', 'stopped'].includes(kind) ? { job: next, to: 'tasks' } : null;
+    goRoom(next, question || '');
+    if (question && here) openTask(question);
+    refresh(true, question || null);
+  }
+  function arriveAt(next, to) { arrival = to ? { job: next, to } : null; }
+  function lockQuestions(locked) {
+    for (const b of questions.children) b.disabled = locked;
+  }
+  function clearInbox() {
+    questions.replaceChildren();
+    inboxPinned = false;
+    arrival = null;
+    paintInbox();
+  }
+  // Runs after a room snapshot is drawn.
+  function arrive() {
+    const a = arrival;
+    if (!a || a.job !== now.job) return;
+    arrival = null;
+    if (a.to === 'approvals') window.madangPermissions?.focus?.();
+    else if (a.to === 'manage') fleet.manageRooms?.();
+    else if (a.to === 'tasks') showTasks();
+  }
+  inboxToggle?.addEventListener('click', () => {
+    window.madangHistory?.hide?.();
+    fleet.hide(false);
+    inboxPinned = true;
+    paintInbox();
+    const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    inbox.scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
+    inbox.focus({ preventScroll: true });
+  });
+  inboxHide?.addEventListener('click', () => {
+    inboxPinned = false;
+    paintInbox();
+    inboxToggle?.focus();
+  });
+
+  // Names of agents and workers are known once their room is on screen, so this is drawn again with it. An agent of a PC has a label of
+  // its own in each room, which says nothing to a person.
+  const met = new Map();
+  const asker = id => id === OWNER ? ME : met.get(id) || (DOT_AGENT.test(id) ? t('Dot 작업자', 'Dot worker') : /^pc[0-9a-f]{16}$/.test(id) ? t('PC 에이전트', 'PC agent') : id);
+  function paintQuestions() {
+    for (const x of now.room?.targets || []) met.set(x.id, who(x.id));
+    const open = now.roomList.flatMap(r => r.questions.map(q => ({ ...q, job: r.job })));
+    sync(questions, open, q => JSON.stringify([q.job, q.id]),
+      q => button(() => {
+        if (now.busy || now.pending) return;
+        goInbox(q.job, 'questions', q.id);
+      }),
+      (node, q) => setText(node, fleet.label(q.job) + ' · ' + (q.job === now.job ? who(q.from) : asker(q.from)) + ' │ ' + preview(textOf(q.body))),
+      t('답변을 기다리는 질문이 없습니다.', 'No questions are waiting for an answer.'));
+  }
+
+  return {
+    INBOX_KINDS, attentionOf, labelRooms, paint: paintInbox, goInbox, arriveAt, lock: lockQuestions, clear: clearInbox, arrive,
+    paintQuestions
+  };
+}

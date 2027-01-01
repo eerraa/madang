@@ -1,0 +1,224 @@
+// What the record of the open room says: which message belongs to which task, conversation or part, whose result stands, and what the owner
+// wrote. Only reads the room; keeps nothing but an index of its messages.
+function createRecord({ dom, words, now, fleet }) {
+  const { preview, previewAmong } = dom;
+  const { OWNER, DOT_AGENT, PART_STATES } = words;
+
+  // What every card asks of the other messages, read once for each list of them: a new answer and an older page bring a new list.
+  // last: the number of the newest reply of a sender to a message. done: the last result that answers a message.
+  const numberOf = id => Number(id.slice(1));
+  let index = { of: null, byId: new Map(), last: new Map(), done: new Map() };
+  function known() {
+    const messages = now.room?.messages || null;
+    if (index.of === messages) return index;
+    index = { of: messages, byId: new Map(), last: new Map(), done: new Map() };
+    for (const m of messages || []) {
+      index.byId.set(m.id, m);
+      const reply = m.from + ' ' + m.replyTo;
+      if (m.replyTo && !(index.last.get(reply) > numberOf(m.id))) index.last.set(reply, numberOf(m.id));
+      if (m.kind === 'DONE') index.done.set(m.replyTo, m);
+    }
+    return index;
+  }
+  const find = id => known().byId.get(id);
+  const can = (message, action) => message?.actions.includes(action);
+  // The owner's own instruction behind one that Madang gave a new worker to take a result over, and how many workers have had
+  // the task by then. Older messages may not be loaded.
+  const chainOf = m => {
+    let id = m.id, workers = 1;
+    for (let from = m.takesOver; from; from = find(from)?.takesOver) { id = from; workers++; }
+    return { id, workers };
+  };
+  const targetOf = id => now.room?.targets.find(t => t.id === id);
+
+  // ---------- conversations: which message belongs to which ----------
+
+  // The instruction a message belongs to, following replies a few steps at most.
+  function rootOf(message) {
+    let m = message;
+    for (let i = 0; m && i < 8; i++) {
+      if (m.kind === 'INSTRUCTION') return m;
+      m = m.replyTo ? find(m.replyTo) : null;
+    }
+    return null;
+  }
+
+  // The conversation the owner last spoke into with this target (a new instruction, a branch or a
+  // continuation), read from the loaded messages. Used when the server sends no thread list.
+  function latestMessageThread(target) {
+    if (!now.room) return null;
+    for (let i = now.room.messages.length - 1; i >= 0; i--) {
+      const m = now.room.messages[i];
+      if (m.to !== target || (m.kind !== 'INSTRUCTION' && m.kind !== 'ANSWER')) continue;
+      const root = rootOf(m);
+      if (root && root.to === target) return root;
+    }
+    return null;
+  }
+
+  // room.threads: each PC agent's recently used conversations, newest first, independent of the
+  // loaded messages. Their bodies are shortened, so they serve continuing and branching only, never
+  // replacing or editing. Malformed rows are left out.
+  const isThread = x => x && typeof x === 'object' && typeof x.id === 'string' && x.id !== '' &&
+    typeof x.to === 'string' && Array.isArray(x.actions) && typeof x.body === 'string';
+  const hasThreads = () => Array.isArray(now.room?.threads);
+  function threadsOf(target) {
+    if (!now.room) return [];
+    if (!hasThreads()) {
+      const latest = latestMessageThread(target);
+      return latest ? [latest] : [];
+    }
+    return now.room.threads.filter(x => isThread(x) && x.to === target)
+      .map((x, i) => [x, i]).sort((a, b) => (Number(b[0].lastAt) || 0) - (Number(a[0].lastAt) || 0) || a[1] - b[1])
+      .map(x => x[0]);
+  }
+  // A conversation by its instruction id: the thread row first, else the loaded message.
+  function threadById(id) {
+    if (!now.room || typeof id !== 'string') return null;
+    return (hasThreads() && now.room.threads.find(x => isThread(x) && x.id === id)) || find(id) || null;
+  }
+  const latestThread = target => threadsOf(target)[0] || null;
+
+  // ---------- results ----------
+
+  // The latest result card a PC worker returned in this conversation.
+  function resultOf(root) {
+    for (let i = now.room.messages.length - 1; i >= 0; i--) {
+      const m = now.room.messages[i];
+      if (m.from === root.to && isResult(m) && rootOf(m) === root) return m;
+    }
+    return null;
+  }
+  function isResult(m) {
+    return (m.kind === 'DONE' || m.kind === 'REPORT') && fleet.isPC(targetOf(m.from)) && rootOf(m)?.to === m.from;
+  }
+
+  // A result to hand over: any agent's DONE or REPORT. The owner's own notes are not results.
+  const isAnyResult = m => (m.kind === 'DONE' || m.kind === 'REPORT') && m.from !== 'pc';
+  // A Dot worker's task opens with its public scope line, which the owner did not write. Nor is what Madang tells the worker that
+  // takes a result over (takesOver, server: dot/look.ts) theirs: the owner's task stands in it between <task> and </task>.
+  const SCOPE_PREFIX = 'MADANG-SCOPE-V1: ';
+  const scopeLine = body => typeof body === 'string' && body.startsWith(SCOPE_PREFIX) && body.includes('\n') ? body.slice(SCOPE_PREFIX.length, body.indexOf('\n')) : '';
+  const ownerText = ({ body, takesOver }) => {
+    const task = takesOver ? /<task>\n([^]*?)\n<\/task>/.exec(body) : null;
+    if (task) return task[1];
+    if (scopeLine(body)) {
+      const text = body.slice(body.indexOf('\n') + 1);
+      return text.startsWith(PART_LINE) ? text.slice(PART_LINE.length) : text;
+    }
+    return String(body || '');
+  };
+
+  // The first line of what the owner wrote names the task, without the marks of a heading.
+  const HEADING = /^#{1,6}[ \t]+/, plainText = m => ownerText(m).trim().replace(new RegExp(HEADING, 'gm'), '');
+  const titleOf = m => plainText(m).split('\n', 1)[0].trim();
+  // How tasks shown beside each other are called, by their ids. Where others here have the same title, the words that follow tell them apart.
+  function namesOf(tasks, max) {
+    const titles = tasks.map(m => preview(titleOf(m), max));
+    return new Map(tasks.map((m, i) => {
+      const same = tasks.filter((other, j) => j !== i && titles[j] === titles[i]).map(plainText);
+      return [m.id, same.length ? previewAmong(plainText(m), same, max) : titles[i]];
+    }));
+  }
+  // [title, a few lines after it] of a long text, up to its next heading. One whose first line is long itself has no title.
+  function opening(text) {
+    const lines = text.split('\n').map(line => line.trim()).filter(Boolean), few = [];
+    const title = lines[0].length > 120 ? '' : lines.shift().replace(HEADING, '');
+    for (const line of lines) {
+      if (HEADING.test(line)) {
+        if (few.length) break;
+        continue;
+      }
+      few.push(line);
+      if (few.length === 3 || few.join('').length > 200) break;
+    }
+    const said = few.join('\n');
+    return [title, said.length > 240 ? said.slice(0, 200).trimEnd() + '…' : said && said + '\u00a0…'];
+  }
+  // What a Dot worker was given as its scope: [its purpose, where that says more than the title does, and the whole of it].
+  function scopeOf(m) {
+    const request = requestOf(m.id), scope = request?.state === 'described' && request.scope || !isStopped(request) && scopeLine(m.body) || '';
+    const purpose = /^Purpose:\s*(\S[\s\S]*?)[.\s]*(?=\sMaterial:|$)/.exec(scope)?.[1] || scope, words = text => text.toLowerCase().replace(/\s+/g, ' ');
+    return [words(titleOf(m)).startsWith(words(purpose)) ? '' : purpose, scope];
+  }
+
+  // What Madang puts before a task that a lead wrote. A copy of PART_LINE (src/dot/lead.mts).
+  const PART_LINE = 'This is one part of a larger task of the owner. The agent that leads that task wrote it and reads your report. It sees nothing else of your work.\n\n';
+  // The task a busy worker is on: the server's, else the latest owner instruction to it here.
+  function workerTask(w) {
+    if (w.taskId) return w.taskId;
+    const list = now.room?.messages || [];
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (m && m.to === w.id && m.kind === 'INSTRUCTION' && !m.dotControl) return m.id;
+    }
+    return '';
+  }
+  const isProgress = m => m.kind === 'REPORT' && m.from !== OWNER && !!m.replyTo && known().last.get(m.from + ' ' + m.replyTo) > numberOf(m.id);
+
+  // A new worker that changed nothing writes only what it saw (dot/look.ts, REPLACES): the result it looked at stays the result.
+  const LOOKED = /^\W*(UN)?CHANGED\b[\s.:,\u2013\u2014-]*(NOT CHECKED\b[\s.:,\u2013\u2014-]*)?(?=\S|$)/i;
+  // The first word of a Dot worker's result that changed nothing is for Madang (dot/workers.mts); the owner reads what follows it.
+  const plainMark = m => m.kind === 'DONE' && DOT_AGENT.test(m.from) && LOOKED.exec(m.body)?.[1] ? LOOKED.exec(m.body) : null;
+  const saidIn = m => { const mark = plainMark(m); return mark ? m.body.slice(mark[0].length) || m.body : m.body; };
+  const doneOf = task => task && known().done.get(task);
+  function standing(done) {
+    for (let i = 0; done && LOOKED.exec(done.body)?.[1] && i < 8; i++) {
+      const before = doneOf(find(done.replyTo)?.takesOver);
+      if (!before) break;
+      done = before;
+    }
+    return done;
+  }
+  // The report that let this result stand, or none.
+  function confirmed(done) {
+    let last = null;
+    for (let next = done, i = 0; (next = doneOf(find(next.replyTo)?.takenOverBy?.task)) && i < 8; i++) last = next;
+    return last && standing(last) === done ? last : null;
+  }
+  // What came of the checks of this task: 'waits' while one goes on, 'changed' once one of them put something right, 'same' when none had to,
+  // '' where nobody checks it.
+  function checkOf(task) {
+    let said = '';
+    for (let m = find(task), i = 0; m?.takenOverBy && i < 8; i++) {
+      const done = doneOf(m.takenOverBy.task);
+      if (!done) return said === 'changed' ? said : 'waits';
+      said = said === 'changed' || !LOOKED.exec(done.body)?.[1] ? 'changed' : 'same';
+      m = find(m.takenOverBy.task);
+    }
+    return said;
+  }
+  // Everything here that belongs to the task of this message, over all workers that had it.
+  function taskMessages(id) {
+    const root = m => {
+      for (let i = 0; m && m.kind !== 'INSTRUCTION' && find(m.replyTo) && i < 8; i++) m = find(m.replyTo);
+      return m;
+    };
+    const first = root(find(id)), turns = new Set();
+    if (!first) return [];
+    for (let m = find(chainOf(first).id) || first; m && !turns.has(m.id); m = find(m.takenOverBy?.task)) turns.add(m.id);
+    return now.room.messages.filter(m => turns.has(root(m).id));
+  }
+  const REQUEST_STATES = new Set(['describing', 'described', 'question', 'refused', 'failed']);
+  const requests = () => (Array.isArray(now.room?.dotRequests) ? now.room.dotRequests : []).filter(r => r && typeof r.task === 'string' && REQUEST_STATES.has(r.state));
+  const requestOf = id => requests().find(r => r.task === id) || null;
+  // Nothing was started: the owner's text waits to be sent again, until that is done or the card is put away.
+  const isStopped = r => !!r && ['question', 'refused', 'failed'].includes(r.state);
+  // An instruction no PC took or nobody approved in time never ran. It is said for a week, as in the inbox, until it is put away.
+  const missed = x => x.state === 'expired' && !x.accepted && !x.result && !x.m.disposition && !(x.m.at < Date.now() - 8 * 86400000);
+  // A Dot worker that never started, whoever asked for it. It is said for a day.
+  const unstarted = x => ['failed', 'rejected'].includes(x.state) && DOT_AGENT.test(String(x.m.to || '')) && !x.result && !x.m.disposition && (!x.request || x.request.state === 'described') &&
+    !(x.m.at < Date.now() - 86400000);
+  const teams = (r = now.room) => (Array.isArray(r?.dotTeams) ? r.dotTeams : []).filter(x => x && typeof x.task === 'string' && typeof x.lead === 'string' && Array.isArray(x.helpers) &&
+    Array.isArray(x.parts)).map(x => ({ ...x, from: typeof x.from?.job === 'string' ? x.from : null, parts: x.parts.filter(p => p && PART_STATES.has(p.state)) }));
+  // The part whose task or answer this message is.
+  const partOf = id => { for (const team of teams()) if (team.parts.some(p => p.task === id)) return team; return null; };
+  // The Dot a part went to: one for a worker already in the team names that worker.
+  const dotOf = (team, p) => DOT_AGENT.test(p.to) ? team.parts.find(q => q.worker === p.to && !DOT_AGENT.test(q.to))?.to || '' : p.to;
+
+  return {
+    find, can, chainOf, targetOf, rootOf, threadsOf, threadById, latestThread, resultOf, isResult, isAnyResult, SCOPE_PREFIX,
+    ownerText, namesOf, opening, scopeOf, workerTask, isProgress, LOOKED, plainMark, saidIn, standing, confirmed, checkOf, taskMessages,
+    requests, requestOf, isStopped, missed, unstarted, teams, partOf, dotOf
+  };
+}

@@ -1,0 +1,805 @@
+// Whom the draft goes to: the worker of the last task or a new one, in two rows, and behind them everyone else, with the settings that go with a
+// Dot worker.
+function createRecipients({
+  dom, words, notice, access, record, people, drafts, now, fleet, updateSubmit, controls, manageActions, endIdle,
+  openTask, jumpTo, act
+}) {
+  const { $, t, localize, codeText, create, setText, sync, button, phone } = dom;
+  const {
+    OWNER, DOT_AGENT, DOT_WHERE, DOT_SWITCH, ROLE_WHERE, noteLine, noteAdvice, WORDS, effortName, seatText, silentText, stoppedText, WORK_OVER, REQUESTS,
+    WORKER_STATES
+  } = words;
+  const { told, tell } = notice;
+  const { viewOnly, approver, directsDots, dotReads } = access;
+  const { find, targetOf, namesOf, workerTask, requests, checkOf, partOf, isStopped, requestOf } = record;
+  const {
+    who, infoOf, dotRole, isOff, roleFact, statusText, dotWorkOf, pickable, endsSoon, workerOf, quietChip, endable,
+    noteAt, readWorkers, nameOf, firstOf, dotOfWorker
+  } = people;
+  const { dotActive, adding, remember, restore } = drafts;
+  const targets = $('targets'), body = $('body');
+
+  // Unselectable recipients stay folded behind one toggle so the usable ones come first.
+  const moreTargets = create('button');
+  moreTargets.type = 'button';
+  moreTargets.className = 'quiet small targets-more';
+  moreTargets.hidden = true;
+  moreTargets.setAttribute('aria-controls', 'targets');
+  moreTargets.setAttribute('aria-expanded', 'false');
+  targets.after(moreTargets);
+  let showUnavailable = false;
+  // A Dot worker choice shows as one of a few rows, with everyone else folded behind them. listOpen: the owner opened the rest.
+  // openMenu: the row whose management panel (⋯) is open.
+  const routes = $('routes'), rest = $('targets-open');
+  let listOpen = false, openMenu = '';
+  rest.addEventListener('click', () => {
+    listOpen = !listOpen;
+    paintTargets();
+    controls();
+  });
+  moreTargets.addEventListener('click', () => {
+    showUnavailable = !showUnavailable;
+    paintTargets();
+  });
+
+  // Recipients that can take a new instruction right now, other than the result's sender.
+  function handoverTargets(result) {
+    const options = [];
+    for (const target of now.room?.targets || []) {
+      if (infoOf(target).kind === 'dot') {
+        // Work goes to a Dot's workers, never to the Dot itself.
+        const dot = { kind: 'spawn', dot: target.id };
+        if (dotReady(dot)) options.push({ key: spawnKey(dot), ids: [], dot, text: target.id + ' · ' + t('새 작업자', 'new worker') });
+      } else if (!target.disabled && target.id !== result.from)
+        options.push({ key: target.id, ids: [target.id], text: [who(target.id), infoOf(target).kind === 'pc' ? 'PC' : ''].filter(Boolean).join(' · ') });
+    }
+    for (const w of readWorkers(now.room)) if (free(w) && w.id !== result.from)
+      options.push({ key: w.id, ids: [], dot: { kind: 'worker', id: w.id }, text: [nameOf(w.id), t('Dot 작업자', 'Dot worker')].join(' · ') });
+    return options;
+  }
+  function targetRow(target, info) {
+    const pc = info.kind === 'pc';
+    const note = info.kind === 'other' ? fleet.targetNote(target) || target.host : '';
+    const role = info.kind === 'dot' ? roleFact(target) : null;
+    return {
+      // A Dot itself is never a recipient, whatever a snapshot says.
+      key: target.id, kind: info.kind, state: '', ids: [target.id], disabled: !!target.disabled || info.kind === 'dot', pinned: !!target.barred,
+      describedBy: target.barred ? 'pc-hint' : '',
+      role: info.kind === 'dot' ? dotRole(target) : '',
+      text: [pc ? who(target.id) : target.id, note, statusText(target)].filter(Boolean).join(' · '),
+      title: pc && who(target.id) !== target.id ? target.id : '', facts: role ? [role] : []
+    };
+  }
+  function targetGroups() {
+    // Selectable first (online before offline), unselectable last; otherwise the server's order.
+    const rank = x => x.disabled ? 2 : x.online ? 0 : 1;
+    const sorted = now.room.targets.map((x, i) => [x, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(x => x[0]);
+    const plain = { pc: [], dot: [], other: [] };
+    const dots = [], work = tasksHere();
+    for (const target of sorted) {
+      const info = infoOf(target);
+      // A Dot the server reports Dot work for gets its own group: new worker, then its workers here.
+      if (info.kind === 'dot' && dotWorkOf(target)) dots.push(dotGroup(target, dots.length, work));
+      else plain[info.kind].push(targetRow(target, info));
+    }
+    const host = now.room.hostId ? fleet.hostName(now.room.hostId) : '';
+    const groups = [];
+    if (plain.pc.length) groups.push({ key: 'pc', kind: 'pc', title: t('PC 에이전트', 'PC agents') + (host ? ' · ' + host : ''), meta: '', rows: plain.pc,
+      noteId: 'pc-hint', note: window.madangPermission.barred(now.room.permission) });
+    groups.push(...dots);
+    if (plain.dot.length) groups.push({ key: 'dot', kind: 'dot', title: 'Dot', meta: '', rows: plain.dot, ...dotNote(plain.dot) });
+    if (plain.other.length) groups.push({ key: 'other', kind: 'other', title: t('기타', 'Other'), meta: '', note: '', rows: plain.other });
+    return groups;
+  }
+  // In words, not only on hover: why a shown Dot takes nothing, and where its switch is.
+  function dotNote(rows) {
+    if (!rows.some(row => !rowHidden(row) && row.role === 'off')) return { note: '' };
+    return { note: t('‘' + DOT_SWITCH + '’이 꺼진 Dot은 구독만 되어 있어 아무것도 받지 않습니다. ', 'A Dot with ‘' + DOT_SWITCH + '’ off is only subscribed and takes nothing. ') + ROLE_WHERE };
+  }
+  // ---------- Dot workers in the recipient picker: one row, one meaning ----------
+
+  // Under each Dot: ＋ New worker, then its workers in this room, busy ones included (never folded). A Dot worker row is
+  // exclusive: picking it clears every other recipient. The Dot itself is a heading and never a recipient.
+  const shortModel = m => m.replace(/^gpt-/, '');
+  // Why ＋ New worker cannot be picked now, in words beside the row (never only on hover).
+  function dotWorkReason(reason) {
+    switch (reason) {
+      case 'role_off': return t('‘' + DOT_SWITCH + '’이 꺼져 있어 새 작업자를 받지 않습니다. ', '‘' + DOT_SWITCH + '’ is off, so it takes no new worker. ') + ROLE_WHERE;
+      case 'not_single': return codeText('dot_not_single') || t('Dot 연결이 정확히 하나이고 대기 중인 승인이 없어야 Dot 작업자를 쓸 수 있습니다.',
+        'The Dot needs exactly one connection and no pending approval to use Dot workers.');
+      case 'not_subscribed': return t('이 Dot에 활성 구독이 없습니다. ChatGPT에서 구독 요청을 한 번 보내세요.',
+        'This Dot has no active subscription. Send the subscription request once in ChatGPT.');
+      default: return t('지금은 새 작업자에게 맡길 수 없습니다.', 'A new worker can’t take work now.');
+    }
+  }
+  const spawnKey = d => (d.lead ? 'lead:' : 'new:') + d.dot;
+  // A lead is a new worker that may have parts of its task done by others.
+  const ABOUT_LEAD = t('일을 나눠 다른 에이전트에게 맡기고 결과를 모아 보고합니다.', 'It hands parts to other agents, checks them and reports once.');
+  // Whom a lead on this Dot may ask besides that Dot, if the owner says so: other Dots, then the agents of this PC. Those also where
+  // this device gives them no task itself: what such a lead asks of them only reads.
+  const helpersFor = dot => ['dot', 'pc'].flatMap(kind => (now.room?.targets || []).filter(x => infoOf(x).kind === kind && x.id !== dot && (!x.disabled || x.barred) && (kind === 'pc' || !isOff(x))).map(x => x.id));
+  const free = w => directsDots() && pickable(w);
+  // While its result is checked the next task can be written for it, but not sent.
+  const checkedNow = w => directsDots() && !!w?.checkedBy && w.state === 'idle' && !w.attention;
+  const AFTER_CHECK = t('확인이 끝나면 보낼 수 있습니다', 'You can send once the check is done');
+  // What a worker that can't take work now is doing, and the one thing to do about it.
+  function workerStatus(w) {
+    const op = w.activeOp, early = op && (op.outcome === 'queued' || op.outcome === 'claimed');
+    if (w.team && !early) {
+      const { team, note } = w.team, action = find(team.task) ? { run: () => jumpTo(team.task) } : null;
+      if (note) return { text: note, tone: '', action: action && { text: note, ...action } };
+    }
+    if (w.attention === 'question' || w.attention === 'blocked') return {
+      text: w.attention === 'question' ? t('질문 대기', 'Waiting for answer') : WORDS.attention.blocked, tone: 'wait',
+      action: w.answerId ? { text: t('질문에 답하기', 'Answer'), write: true, run: () => answerWorker(w) } : null };
+    if (w.attention === 'uncertain' || w.state === 'uncertain' || op?.outcome === 'uncertain')
+      return { text: WORDS.attention.uncertain + (!directsDots() ? '' : w.canCheck ? t(' · 상태를 물어보세요', ' · ask for its status')
+        : t(' · 결과를 기다리거나 끝내세요', ' · wait for its result or end it')), tone: 'wait' };
+    if (requests().some(r => r.worker === w.id && r.state === 'describing')) return { text: REQUESTS.get('describing'), tone: '' };
+    if (w.dotWait) return { tone: '', text: silentText() };
+    if (w.seat) return { tone: '', text: seatText(w) };
+    if (w.state === 'spawning' || (op?.kind === 'spawn' && early)) return { tone: '', text: WORDS.worker.spawning + t(' · Dot 응답 대기', ' · waiting for Dot') };
+    if (op?.kind === 'dispatch' && early) return { tone: '', text: t('전달 중', 'Dispatching') };
+    if (w.state === 'busy' || op) {
+      const task = workerTask(w);
+      const text = (w.stopped ? stoppedText(w) : t('작업 중', 'Working')) + (task ? ' · #' + task : '');
+      const tone = w.stopped ? 'wait' : '';
+      return task ? { text, tone, action: { text, run: () => openTask(task) } } : { text, tone };
+    }
+    if (w.state === 'idle') return { text: t('대기 · 지금은 보낼 수 없음', 'Idle · can’t take work now'), tone: 'off' };
+    return { text: WORKER_STATES.get(w.state) || w.state || t('상태 미확인', 'State unknown'), tone: 'off' };
+  }
+
+  function answerWorker(w) {
+    if (!find(w.answerId)) return tell(t('#' + w.answerId + ' 메시지는 불러온 기록에 없습니다.', '#' + w.answerId + ' is not in the loaded messages.'));
+    if (now.draft.dot) {
+      now.draft.dot = null;
+      paintTargets();
+    }
+    act(w.answerId, 'answer');
+  }
+  // What each worker here is at or did last, called as on the task cards.
+  function tasksHere() {
+    const tasks = readWorkers(now.room).map(w => [w.id, find(workerTask(w))]).filter(([, m]) => m), names = namesOf(tasks.map(([, m]) => m), 48);
+    return new Map(tasks.map(([id, m]) => [id, '#' + m.id + ' · ' + names.get(m.id)]));
+  }
+  const workerMeta = w => [w.model && shortModel(w.model), w.effort].filter(Boolean).join(' · ');
+  // controlledBy 'lead' covers local leads and Dot leads alike, so the copy names neither.
+  const LEAD_CHIP = () => ({ key: 'lead', tone: 'claim', text: t('리드가 관리', 'Managed by lead'),
+    title: t('리드도 이 작업자에게 일을 보냅니다. 여기서 보낸 일이 끝날 때까지 리드는 이 작업자에게 보낼 수 없습니다.',
+      'A lead also sends work to this worker. Until a task sent here ends, the lead cannot send it any.') });
+  // Madang gave this turn's inbox key once and the same code came back: someone else on the Dot may have used it.
+  const REUSED_CHIP = () => ({ key: 'reused', tone: 'off', text: t('수신함 코드가 두 번 쓰임', 'Inbox code used twice'),
+    title: t('다른 Dot 에이전트가 이 작업자의 코드를 썼을 수 있습니다. 먼저 쓴 쪽만 지시를 읽었습니다. 끝내고 새 작업자에게 맡기세요.',
+      'Another agent on this Dot may have used this worker’s code. Only the first to use it read the task. End it and use a new worker.') });
+  let flash = { key: '', until: 0 }; // the worker row just spawned or sent to, highlighted for 2 s
+  function lightUp(id) {
+    flash = { key: id, until: Date.now() + 2000 };
+    setTimeout(paintTargets, 2100);
+  }
+  // What was last said about a Dot worker, and why the last request to one was refused, until the owner picks again.
+  let dotNotice = '', dotRefused = '';
+  function dotSays(text, refused = false) {
+    dotNotice = text;
+    if (refused) dotRefused = text;
+    return text;
+  }
+  function dotGroup(target, index, tasks) {
+    const work = dotWorkOf(target), id = target.id;
+    const role = roleFact(target);
+    const noteId = 'dot-hint-' + index;
+    const workers = readWorkers(now.room).filter(w => w.dot === id);
+    const open = dotReady({ kind: 'spawn', dot: id });
+    const rows = [];
+    // A device that does not direct Dots sees what is there but gets no row to start new work. Why is said once, at the first Dot.
+    const barred = !directsDots() && !viewOnly() && !index;
+    if (directsDots()) {
+      const off = isOff(target), why = open ? [] : [{ key: 'reason', tone: '', text: dotWorkReason(work.reason) }];
+      rows.push({ key: 'new:' + id, kind: 'dot', state: off ? 'unused' : 'new', ids: [], exclusive: { kind: 'spawn', dot: id }, describedBy: noteId,
+        disabled: !open, pinned: !off, title: '', text: t('＋ 새 작업자에게 맡기기', '+ New worker'), facts: why, actions: [] });
+      if (!off) rows.push({ key: 'lead:' + id, kind: 'dot', state: 'new', ids: [], exclusive: { kind: 'spawn', dot: id, lead: true }, describedBy: noteId,
+        disabled: !open, pinned: true, title: '', text: t('＋ 닷 리드에게 맡기기', '+ New lead'),
+        facts: [...(index ? [] : [{ key: 'about', tone: '', text: ABOUT_LEAD }]), ...why], actions: [] });
+    }
+    const lit = w => flash.key === w.id && flash.until > Date.now();
+    // That this device adds to no task holds for all of them: it is said at the first.
+    const first = workers.find(w => w.noAddition);
+    const row = w => {
+      const ready = free(w), held = !ready && checkedNow(w), status = ready || held ? null : workerStatus(w);
+      const ends = ready ? endsSoon(w.endsAt) : '';
+      // One at work takes no other task, but more for the one it is at.
+      const adds = !ready && w.canAdd && !!w.opId, why = open && !ready && !held && !adds && (approver() || w === first) ? w.noAddition : '';
+      const facts = [{ key: 'meta', tone: 'kind', text: [workerMeta(w), ready ? t('대기', 'Idle') : held ? AFTER_CHECK : adds ? t('덧붙일 수 있음', 'takes additions') : '', ends].filter(Boolean).join(' · '),
+        title: ends && t('7일 동안 일을 맡지 않은 작업자는 끝납니다. 일을 맡기면 남습니다.', 'A worker without a task for 7 days ends. A new task keeps it.') }];
+      if (w.controlledBy === 'lead') facts.push(LEAD_CHIP());
+      if (w.team?.leads) facts.push({ key: 'team', tone: 'claim', text: t('닷 리드', 'Lead') });
+      if (w.accessReused) facts.push(REUSED_CHIP());
+      if (quietChip(w)) facts.push(quietChip(w));
+      if (status && !status.action?.run || status?.action?.write) facts.push({ key: 'status', tone: status.tone, text: status.text });
+      if (tasks.has(w.id)) facts.push({ key: 'task', tone: 'task', text: tasks.get(w.id) });
+      if (why) facts.push({ key: 'why', tone: 'task', text: why });
+      return {
+        key: w.id, kind: 'worker', state: ready ? 'idle' : 'busy', ids: [],
+        exclusive: ready || held ? { kind: 'worker', id: w.id } : adds ? { kind: 'add', id: w.id, opId: w.opId } : null,
+        describedBy: ready || held || adds ? noteId : '', disabled: !ready && !held && !adds, pinned: true, text: nameOf(w.id), title: w.id,
+        facts, actions: [status?.action], manage: manageActions(w), flash: lit(w)
+      };
+    };
+    rows.push(...workers.filter(free).map(row), ...workers.filter(w => !free(w)).map(row));
+    const usual = !work.open ? t('열린 작업자 없음', 'No open workers')
+      : t('열린 작업자 ' + work.open + '명', work.open + ' open') + t(' · 작업 중 ', ' · working ') + work.busy + t(' · 대기 ', ' · idle ') + (work.open - work.busy);
+    return {
+      key: 'dot:' + id, kind: 'dot', title: 'Dot · ' + id, titleHint: role?.title || '',
+      meta: isOff(target) ? role?.text || '' : work.note ? noteLine(work.note) : usual, usual,
+      metaTitle: work.note ? noteAdvice(work.note) : t('모든 방에 열려 있는 작업자입니다. ChatGPT는 보통 Dot마다 서브에이전트까지 6명이 동시에 일하게 합니다. 대기 중인 작업자는 세지 않습니다.', 'Workers open in every room. ChatGPT usually lets six per Dot work at once, subagents included. Idle ones do not count.'),
+      idle: directsDots() ? workers.filter(endable) : [],
+      note: barred ? t('이 기기로는 Dot에게 맡길 수 없습니다. ‘작업 지시’나 ‘작업 지시와 승인’ 기기를 쓰세요.', 'This device cannot give tasks to Dots. Use one with ‘Assign tasks’ or ‘Assign and approve’.')
+        : [work.note && noteLine(work.note) + '. ' + noteAdvice(work.note), directsDots() && t('일은 작업자 한 명에게 바로 갑니다. 고르면 다른 선택은 해제됩니다.', 'A task goes straight to one worker; picking one clears other targets.')].filter(Boolean).join(' '),
+      noteId, noteQuiet: !barred, quiet: !!work.note, rows
+    };
+  }
+  // ---------- the rows in view: who goes on, or begins anew ----------
+
+  // The owner's latest task here that a Dot worker had, unless they gave one to an agent of the PC since: { m, id, w, dot }, or null.
+  // id: the worker, w: as it is now, if it is still there. A task that never started counts for nothing.
+  function lastTask() {
+    const m = now.room.messages.findLast(m => m.from === OWNER && m.kind === 'INSTRUCTION' && !m.dotControl && !m.takesOver && !m.disposition && !partOf(m.id) &&
+      !isStopped(requestOf(m.id)) && !['failed', 'rejected', 'expired'].includes(String(m.state || '').toLowerCase()));
+    return m && DOT_AGENT.test(m.to) ? { m, id: m.to, w: workerOf(m.to), dot: dotOfWorker(m.to) } : null;
+  }
+  // A new worker of this Dot, if it takes work. Another Dot never takes its place.
+  const newOne = dot => [{ kind: 'spawn', dot }].find(dotReady);
+  // The Dot to begin with where none was used yet: the only one that takes work.
+  function onlyDot() {
+    const ready = now.room.targets.filter(x => dotReady({ kind: 'spawn', dot: x.id }));
+    return ready.length === 1 ? ready[0].id : '';
+  }
+  // What the page offers, the one it would choose first. used: the Dot that was just given a task, which the messages do not show yet.
+  // A worker that a lead gives work to is the lead's, and never offered here.
+  function offered(used) {
+    const last = lastTask(), w = !used && last?.w?.controlledBy !== 'lead' && !last?.w?.team && last?.w, fresh = newOne(used || (last ? last.dot : onlyDot()));
+    const on = w && { kind: 'worker', id: w.id }, more = w && { kind: 'add', id: w.id, opId: w.opId };
+    return [on && canHold(on) && on, fresh, more && dotReady(more) && more].filter(Boolean);
+  }
+  const sameDot = (a, b) => !!a && !!b && a.kind === b.kind && (a.kind === 'spawn' ? spawnKey(a) === spawnKey(b) : a.id === b.id);
+  const routeKey = d => d.kind === 'spawn' ? spawnKey(d) : d.kind + ':' + d.id;
+  // [what the row is, what it means for the task written next]
+  function routeText(d) {
+    if (d.kind === 'spawn') return d.lead
+      ? [t(d.dot + '의 닷 리드에게 맡기기', 'Give it to a new lead of ' + d.dot), t('도움을 받을 곳: ', 'May ask ') + [d.dot, ...(d.helpers || [])].map(who).join(', ')]
+      : [t(d.dot + ' 새 작업자', 'New worker of ' + d.dot), t('앞 일을 모르고 새로 시작합니다', 'Starts fresh, without what was done before')];
+    const w = workerOf(d.id), task = find(workerTask(w || { id: d.id })), title = task ? namesOf([task], 48).get(task.id) : '', name = who(firstOf(d.id));
+    if (d.kind === 'add') return [t(name + '의 일에 덧붙이기', 'Add to the task of ' + name), title && t('하던 일: ', 'At work on: ') + title];
+    return [t(name + '에게 이어서', 'Continue with ' + name), [title && t('앞 일: ', 'Last task: ') + title,
+      checkedNow(w) ? AFTER_CHECK : t('그 대화를 이어갑니다', 'its conversation goes on') + (task && checkOf(task.id) === 'changed' ? t(' · 고쳐진 결과도 함께 전합니다', ' · the corrected result goes along') : '')].filter(Boolean).join(' · ')];
+  }
+  // What happens to a task given now, where its Dot does not answer. The open list says it at the Dot. An addition needs no word of the Dot.
+  function routeNote(d) {
+    const note = d.kind === 'add' ? null : noteAt(d.kind === 'worker' ? workerOf(d.id)?.dot : d.dot);
+    return !note ? '' : note.state === 'unreachable' ? t('ChatGPT가 이 Dot의 신호를 받지 않아 지금은 시작하지 못합니다', 'ChatGPT does not accept signals for this Dot, so a task cannot start now')
+      : t('답 없음 · 지금 맡기면 Dot이 답할 때 시작합니다', 'No answer · a task given now starts once the Dot answers');
+  }
+  function makeRoute() {
+    const label = create('label', 'route'), input = create('input'), text = create('span', 'route-text');
+    input.type = 'radio';
+    input.name = 'route';
+    input.addEventListener('change', () => {
+      now.draft.suggest = false;
+      pickDot(label.choice);
+      paintTargets();
+      controls();
+    });
+    text.append(create('strong'), create('span', 'route-about'), create('span', 'route-note'));
+    label.append(input, text);
+    return label;
+  }
+  function updateRoute(label, d) {
+    const [input, text] = label.children, [name, about, note] = text.children, [called, means] = routeText(d), chosen = sameDot(d, now.draft.dot), said = chosen && !listOpen ? routeNote(d) : '';
+    label.choice = d;
+    input.value = label.dataset.key;
+    if (input.checked !== chosen) input.checked = chosen;
+    setText(name, called);
+    setText(about, means);
+    about.hidden = !means;
+    setText(note, said);
+    note.hidden = !said;
+  }
+  // The rows stand while a Dot worker is chosen; an agent of the PC is chosen in the list, which is open then.
+  function paintRoutes() {
+    const d = dotActive() && directsDots() && now.room ? now.draft.dot : null, folded = !!d && !listOpen, had = routes.contains(document.activeElement) || document.activeElement === rest;
+    const list = d ? offered() : [], all = d && !list.some(x => sameDot(x, d)) ? [...list, d] : list;
+    routes.hidden = rest.hidden = !d;
+    targets.hidden = folded;
+    moreTargets.classList.toggle('folded', folded);
+    sync(routes, all, routeKey, makeRoute, updateRoute);
+    if (!d) {
+      listOpen = false;
+      if (had) targets.querySelector('input:not(:disabled)')?.focus({ preventScroll: true });
+      return;
+    }
+    // Workers that wait for the owner are still counted there.
+    const waits = folded ? readWorkers(now.room).filter(w => w.attention).length : 0;
+    setText(rest, (folded ? t('다른 대상 보기', 'Show other recipients') : t('다른 대상 접기', 'Hide other recipients')) +
+      (waits ? t(' · 확인할 작업자 ' + waits + '명', waits === 1 ? ' · 1 worker needs you' : ' · ' + waits + ' workers need you') : ''));
+    rest.dataset.waits = String(!!waits);
+    rest.setAttribute('aria-expanded', String(!folded));
+  }
+  // The page chooses only until the owner has chosen or written something, and chooses anew with what comes in: the worker of the last
+  // task goes on, or a new one begins while that is at work. Where the owner last gave work to an agent of the PC, nobody is chosen.
+  function suggestDot(opening, used) {
+    const d = now.draft;
+    if (!d.suggest || listOpen || d.selected.size || d.link || d.mode !== 'send' || now.pending || body.value.trim() && (d.dot || !opening)) return;
+    const agents = now.room.targets.some(x => !x.disabled && infoOf(x).kind !== 'dot'), next = used || lastTask() || !agents && !now.room.messages.some(m => m.from === OWNER && m.kind === 'INSTRUCTION') ? offered(used)[0] : null;
+    if (next && next.kind !== 'add' && !sameDot(next, d.dot)) pickDot(next);
+  }
+  // A worker may be chosen that only waits for the check of its result: then the text can be written, and is sent after it.
+  function canHold(d) {
+    return dotReady(d) || d?.kind === 'worker' && checkedNow(workerOf(d.id)) && !!dotWorkOf(targetOf(workerOf(d.id).dot))?.available;
+  }
+  // What can follow a finished task: its worker goes on, or, once that has ended, a new one begins. { choice, text }, or null.
+  function nextFor(id) {
+    if (!now.room || !directsDots() || !DOT_AGENT.test(id)) return null;
+    const first = firstOf(id), w = workerOf(first), choice = w ? { kind: 'worker', id: first } : newOne(dotOfWorker(first));
+    if (!choice || w?.controlledBy === 'lead' || w?.team || !dotReady(choice)) return null;
+    return { choice, text: w ? routeText(choice)[0] : t('새 작업자에게 맡기기', 'Give it to a new worker') };
+  }
+  // The chosen Dot target can still take the draft now.
+  function dotReady(d = now.draft.dot) {
+    if (!d || !now.room || !directsDots()) return false;
+    if (d.kind === 'spawn') {
+      const target = targetOf(d.dot);
+      return !!target && !target.disabled && !isOff(target) && !!dotWorkOf(target)?.available;
+    }
+    const w = workerOf(d.id);
+    return !!w && (d.kind === 'add' ? w.canAdd && w.opId === d.opId : pickable(w));
+  }
+  // Why the choice that was made can take the draft no more.
+  function lostText(d) {
+    const w = d.kind === 'add' ? workerOf(d.id) : null, over = d.kind === 'add' && (!w || w.opId !== d.opId || w.state === 'idle');
+    return over ? WORK_OVER : w?.noAddition || t('고른 대상을 이제 쓸 수 없습니다. 받는 대상을 다시 고르세요.', 'Target availability changed. Pick a target again.');
+  }
+  // After a new snapshot: a choice that can no longer take the draft goes.
+  function dropUnusable() {
+    // A Dot itself is never a recipient: work goes to its workers.
+    const enabled = new Set(now.room.targets.filter(t => !t.disabled && infoOf(t).kind !== 'dot').map(t => t.id));
+    // Do not silently deliver a multi-recipient draft to only a subset.
+    const dropped = [...now.draft.selected].filter(id => !enabled.has(id));
+    if (dropped.length) {
+      now.draft.selected.clear();
+      now.draft.suggest = false;
+      if (!now.pending) tell(dropped.some(id => targetOf(id)?.barred) ? window.madangPermission.barred(now.room.permission)
+        : t('받는 대상이 바뀌었습니다. 다시 고르세요.', 'Recipients changed. Choose again.'));
+    }
+    // A Dot worker target that can no longer take the draft is dropped too, unless a retry of it is waiting.
+    if (now.draft.dot && now.pending?.kind !== 'dot' && !canHold(now.draft.dot)) {
+      // What the page had chosen itself it chooses anew (suggestDot).
+      if (now.draft.suggest && !body.value.trim()) return void (now.draft.dot = null);
+      // A refusal just shown already says why; anything else just said of a worker stays, with this after it.
+      const shown = told(), lost = lostText(now.draft.dot);
+      now.draft.dot = null;
+      now.draft.suggest = false;
+      if (!shown || shown !== dotRefused) tell(shown && shown === dotNotice ? shown.replace(/\.$/, '') + ' · ' + lost : lost);
+    }
+  }
+  // The sr-only live region of the picker: what an exclusive pick did to the other recipients.
+  function announce(text) {
+    const live = $('targets-live');
+    if (!live) return;
+    live.textContent = '';
+    if (text) setTimeout(() => { live.textContent = text; }, 30);
+  }
+  function pickDot(choice) {
+    const cleared = now.draft.selected.size > 0;
+    now.draft.selected.clear();
+    now.draft.session = null;
+    listOpen = false;
+    openMenu = '';
+    dotRefused = '';
+    if (choice.kind === 'spawn') {
+      const o = now.room.dotWorkerOptions, old = now.draft.dot?.kind === 'spawn' ? now.draft.dot : null;
+      now.draft.dot = { ...choice, model: o.models.includes(old?.model) ? old.model : o.defaultModel,
+        effort: o.efforts.includes(old?.effort) ? old.effort : o.defaultEffort, ...(choice.lead && { helpers: choice.helpers || (old?.dot === choice.dot && old.helpers) || [] }) };
+    } else now.draft.dot = { ...choice };
+    if (cleared) announce(t('다른 받는 대상을 해제했습니다', 'Cleared other recipients'));
+  }
+  // From the card of a task or from its result: what is written next goes there. What is written already stays.
+  function writeTo(choice, said) {
+    if (now.busy || now.pending || !now.fresh) return;
+    if (!dotReady(choice)) return tell(lostText(choice));
+    fleet.hide(false);
+    remember();
+    Object.assign(now.draft, { link: null, mode: 'send', suggest: false });
+    restore();
+    pickDot(choice);
+    paintTargets();
+    controls();
+    tell(said);
+    body.focus();
+  }
+  const addTo = id => writeTo({ kind: 'add', id, opId: workerOf(id)?.opId }, t('덧붙일 글을 쓰세요.', 'Write what to add.'));
+  const goOn = id => {
+    const next = nextFor(id);
+    if (next) writeTo(next.choice, t('이어서 맡길 일을 쓰세요.', 'Write what to do next.'));
+  };
+  const dotMatches = x => sameDot(x, now.draft.dot);
+
+  // The inline panel in the #selections slot: model and effort for a new worker, one factual line for a chosen one.
+  const dotConfig = $('dot-config'), dotModel = $('dot-model'), dotEffort = $('dot-effort');
+  const dotConfigNote = $('dot-config-note'), dotConfigDetail = $('dot-config-detail'), dotConfigLead = $('dot-config-lead');
+  const dotConfigMore = dotConfigDetail.parentElement, dotFolder = $('dot-config-folder');
+  // What follows once the worker is done, by the Dot's own setting: it can double the time and usage, so it is said before sending.
+  const LOOKS = new Map(localize([
+    ['new', '켜짐', 'on'], ['until', '켜짐 · 고칠 것이 없을 때까지', 'on · until nothing is left to fix'], ['again', '꺼짐 · 같은 작업자가 다시 확인', 'off · the same worker looks again'], ['off', '꺼짐', 'off']
+  ]));
+  const LOOK_NOTES = new Map(localize([
+    ['new', '끝나면 마당이 확인 작업자를 불러 결과를 확인하고 고치게 합니다. 시간과 사용량이 두세 배 듭니다.', 'When it is done, Madang calls a worker that checks the result and fixes it. It takes two to three times the time and usage.'],
+    ['until', '끝나면 마당이 확인 작업자를 불러 결과를 확인하고 고치게 합니다. 고친 것이 있으면 다른 확인 작업자가 또 봅니다(최대 다섯 번). 그만큼 시간과 사용량이 늘어납니다.', 'When it is done, Madang calls a worker that checks the result and fixes it, and another one after it while there is something to fix (five at most). Each adds time and usage.'],
+    ['again', '끝나면 같은 작업자가 결과를 한 번 더 확인합니다.', 'When it is done, the same worker looks at its result once more.'],
+    ['off', '첫 결과를 그대로 받습니다.', 'You get the first result as it is.']
+  ]));
+  // One task may go without what the Dot's setting asks for.
+  const dotAsIs = $('dot-as-is'), asIs = () => !dotAsIs.hidden && now.draft.asIs;
+  dotAsIs.control.addEventListener('change', () => { now.draft.suggest = false; now.draft.asIs = dotAsIs.control.checked; paintDotLook(now.draft.dot); });
+  function paintDotLook(d) {
+    const dot = d.dot || workerOf(d.id)?.dot, look = targetOf(dot)?.dotLook, node = $('dot-config-look');
+    // What is added goes to a task that began elsewhere.
+    const reads = dotReads(), limit = $('dot-config-limit');
+    limit.hidden = d.kind === 'add' || !reads;
+    setText(limit, reads);
+    node.hidden = d.kind === 'add' || !LOOKS.has(look);
+    dotAsIs.hidden = node.hidden || reads || look === 'off';
+    dotAsIs.control.checked = asIs();
+    if (node.hidden) return;
+    // Work that only reads is not looked at again.
+    const once = reads && look !== 'off';
+    setText($('dot-config-look-name'), t('완료 후 확인: ', 'Check when done: ') + (asIs() ? t('이 일만 꺼짐', 'off for this task') : LOOKS.get(look)) + '.');
+    setText($('dot-config-look-text'), asIs() ? LOOK_NOTES.get('off') : (once ? t('읽기만 하는 일이라 다시 확인하지 않고 첫 결과를 바로 받습니다.', 'This only reads, so nobody checks it again: you get the first result at once.')
+      : LOOK_NOTES.get(look)) +
+      t(' ' + DOT_WHERE + ' → 완료 후 확인에서 바꿉니다.', ' Change it in ' + DOT_WHERE + ' → Check when done.'));
+    $('dot-config-look-open').hidden = phone;
+  }
+  const configNote = text => { dotConfigNote.hidden = !text; setText(dotConfigNote, text); };
+  // A Dot worker's task opens with one public line, its scope. The owner may write it; otherwise the Dot words it from the task.
+  const dotScope = $('dot-scope'), dotScopeNote = $('dot-scope-note'), dotScopeBox = $('dot-scope-box');
+  function dotScopeOf() {
+    // An addition stays within the scope of its task.
+    const text = adding() ? '' : (now.draft.scope || '').trim();
+    return text && !/[\p{Cc}\p{Cs}\u2028\u2029]/u.test(text) && new TextEncoder().encode(text).length <= 512 ? text : '';
+  }
+  // Folders and files on the PC that the instruction names and a scope written by hand does not. A worker stops at those.
+  // A Korean particle may follow a path without a space.
+  function pathsOutside(text, scope) {
+    const found = s => [...s.matchAll(/(?<![\w/\\])(?:[A-Za-z]:[\\/]|\/(?=[\w.-]+\/))[^\s"'`<>|*?,;:()\[\]{}]*/g)]
+      .map(m => m[0].replace(/[.\\/]+$/, '')), bare = p => p.replace(/[^\x00-\x7f]+$/, '').replace(/[.\\/]+$/, '');
+    const plain = p => p.replaceAll('\\', '/').toLowerCase(), named = found(scope).flatMap(p => [p, bare(p)]).filter(p => p.length > 3).map(plain);
+    return [...new Set(found(text).map(bare).filter(p => p.length > 3))].filter(p => !named.some(n => plain(p) === n || plain(p).startsWith(n + '/')));
+  }
+  const scopeReady = () => adding() || !!dotScopeOf() || !(now.draft.scope || '').trim();
+  function paintDotScope(locked) {
+    const value = now.draft.scope || '';
+    // What will be sent is never folded away.
+    if (value.trim()) dotScopeBox.open = true;
+    setText($('dot-scope-name'), t('작업 범위 직접 쓰기(선택)', 'Write the task scope (optional)'));
+    if (dotScope.value !== value) dotScope.value = value;
+    dotScope.disabled = locked;
+    const long = !scopeReady();
+    dotScope.setAttribute('aria-invalid', String(long));
+    const outside = long || !value.trim() ? [] : pathsOutside(body.value, value);
+    dotScopeNote.dataset.tone = outside.length ? 'warn' : '';
+    setText(dotScopeNote, outside.length ? t('지시에 적은 ' + outside[0] + (outside.length > 1 ? ' 외 ' + (outside.length - 1) + '곳' : '') + '이(가) 작업 범위에 없습니다. 작업자는 범위에 없는 곳을 열지 않고 멈춥니다. 이 칸에 그 폴더도 적으세요.',
+      'The scope leaves out ' + outside[0] + (outside.length > 1 ? ' and ' + (outside.length - 1) + ' more' : '') + ' from your instruction. A worker does not open what the scope leaves out, and stops. Add that folder here too.')
+      : long ? t('작업 범위가 너무 깁니다. 한글은 170자 정도까지 쓸 수 있습니다.', 'The scope is too long: 512 bytes at most.')
+      : t('목적, 볼 자료, 허용할 도구와 행동을 한 줄로 적습니다. 비워 두면 지시 내용으로 정리합니다.',
+        'State the purpose, material, allowed tools and actions in one line. Left empty, it is worked out from your instruction.'));
+  }
+  function foldScope() { dotScopeBox.open = false; }
+  // The text changed: a scope written by hand may leave out a folder that it names.
+  function checkScope() {
+    if ((now.draft.scope || '').trim()) paintDotScope(dotScope.disabled);
+  }
+  function fillSelect(select, rows) {
+    const sig = JSON.stringify(rows);
+    if (select.dataset.sig === sig) return;
+    select.dataset.sig = sig;
+    select.replaceChildren(...rows.map(([value, text]) => { const o = create('option'); o.value = value; o.textContent = text; return o; }));
+  }
+  // Whom a lead may ask. Its own Dot always; the owner marks the others for this task.
+  const dotHelpers = $('dot-helpers'), dotHelpersList = $('dot-helpers-list');
+  function paintHelpers(d, locked) {
+    dotHelpers.hidden = !d.lead;
+    if (!d.lead) return;
+    const others = helpersFor(d.dot);
+    d.helpers = (d.helpers || []).filter(x => others.includes(x));
+    sync(dotHelpersList, [d.dot, ...others], x => x, () => {
+      const label = create('label'), input = create('input'), name = create('span');
+      label.className = 'helper';
+      input.type = 'checkbox';
+      input.addEventListener('change', () => {
+        const d = now.draft.dot, id = label.dataset.key;
+        if (!d?.lead) return;
+        now.draft.suggest = false;
+        d.helpers = helpersFor(d.dot).filter(x => x === id ? input.checked : d.helpers.includes(x));
+        controls();
+      });
+      label.append(input, name);
+      return label;
+    }, (label, id) => {
+      const [input, name] = label.children, own = id === d.dot;
+      input.checked = own || d.helpers.includes(id);
+      input.disabled = own || locked;
+      const target = (now.room?.targets || []).find(x => x.id === id);
+      setText(name, who(id) + (target && infoOf(target).kind === 'pc' ? t(' · PC', ' · PC') : ''));
+    });
+  }
+  function paintDotConfig(locked) {
+    if (!dotConfig) return;
+    const d = now.room && dotActive() && directsDots() && !now.pending ? now.draft.dot : null;
+    if (dotConfig.hidden !== !d) dotConfig.hidden = !d;
+    // A phone has no Ctrl key.
+    if (!body.dataset.placeholder) body.dataset.placeholder = matchMedia('(hover: none) and (pointer: coarse)').matches ? body.placeholder.split(' · ')[0] : body.placeholder;
+    const holder = d?.lead ? t('닷 리드에게 맡길 일', 'Task for the lead') : d?.kind === 'spawn' ? t('새 작업자에게 맡길 첫 일', 'First task for the new worker')
+      : d?.kind === 'add' ? t('하던 일에 덧붙일 글', 'What to add to the task') : body.dataset.placeholder;
+    if (body.placeholder !== holder) body.placeholder = holder;
+    if (!d) return;
+    dotConfig.dataset.kind = d.kind;
+    const spawn = d.kind === 'spawn', add = d.kind === 'add';
+    dotConfig.querySelector('.dot-config-picks').hidden = !spawn;
+    $('dot-config-effort').hidden = true;
+    dotScopeBox.hidden = dotConfigMore.hidden = add;
+    paintHelpers(d, locked || !now.fresh);
+    paintDotScope(locked || !now.fresh);
+    paintDotLook(d);
+    const folder = typeof now.room.folder === 'string' && !add ? now.room.folder : '';
+    dotFolder.hidden = !folder;
+    setText(dotFolder, folder && t('작업 폴더: ', 'Project folder: ') + folder + (dotReads() ? '' : t(' · 만든 파일도 여기에 둡니다', ' · new files go here too')));
+    if (spawn) {
+      const o = now.room.dotWorkerOptions;
+      dotConfig.setAttribute('aria-label', d.lead ? t('닷 리드 · ' + d.dot, 'Lead · ' + d.dot) : t('새 Dot 작업자 · ' + d.dot, 'New Dot worker · ' + d.dot));
+      fillSelect(dotModel, o.models.map(m => [m, m]));
+      fillSelect(dotEffort, o.efforts.map(e => [e, effortName(e)]));
+      if (!o.models.includes(d.model)) d.model = o.defaultModel;
+      if (!o.efforts.includes(d.effort)) d.effort = o.defaultEffort;
+      if (dotModel.value !== d.model) dotModel.value = d.model;
+      if (dotEffort.value !== d.effort) dotEffort.value = d.effort;
+      dotModel.disabled = dotEffort.disabled = locked || !now.fresh;
+      configNote('');
+      // A lead has the parts of its task done by others, and starts none itself.
+      $('dot-config-effort').hidden = d.effort !== 'ultra' || !!d.lead;
+      setText(dotConfigDetail, (d.lead ? t('맡긴 일은 한 번에 3개, 한 과제에 12개까지입니다. Dot 작업자의 모델과 추론 수준은 리드와 같고, PC 에이전트는 자기 설정을 씁니다. PC 에이전트는 PC 권한을, Dot 작업자는 일손에서 정한 권한을 따릅니다. ',
+        'It may ask for 3 parts at a time and 12 in all. Dot workers run with its model and reasoning level, agents on the PC with their own settings. Agents on the PC keep to the PC’s permission, Dot workers to what Ilson allows their Dot. ') : '') + t('모델과 추론 수준은 요청값입니다. 실제로 그 값으로 실행됐는지는 마당이 확인하지 못합니다. 이름은 자동으로 ' + d.effort + '-N이 됩니다. Dot이 지시를 읽고 작업자를 직접 부릅니다. 지시가 Dot 대화에 남습니다. ' + d.dot + '의 ChatGPT 연결을 함께 쓰며, 연결은 ' + DOT_WHERE + '에서 관리합니다. 일하는 작업자를 끝내면 ChatGPT에도 멈추라고 요청하지만, 멈췄는지는 확인하지 못합니다.',
+        'The model and reasoning level are what is requested; Madang cannot verify what actually runs. It is named ' + d.effort + '-N automatically. The Dot reads the instruction and starts the worker itself. The instruction stays in the Dot’s conversation. It shares ' + d.dot + '’s ChatGPT connection, managed in ' + DOT_WHERE + '. When you end a worker at work, ChatGPT is asked to stop it too; whether it did is not verified.'));
+      dotConfigLead.hidden = true;
+      return;
+    }
+    const w = workerOf(d.id);
+    const name = nameOf(d.id);
+    dotConfig.setAttribute('aria-label', t('Dot 작업자 · ', 'Dot worker · ') + name);
+    if (add) {
+      configNote(t('작업자를 깨우거나 멈추지 않습니다. 작업자는 다음 보고 때, 늦어도 끝나기 전에 받습니다. 그 일의 작업 범위 안에서 하며, 4KB(한글 1,300자쯤)까지 쓸 수 있습니다.',
+        'This neither wakes nor stops the worker. The worker gets it with its next report, or before it ends at the latest, and keeps within the scope of that task. 4 KB at most.'));
+      dotConfigLead.hidden = true;
+      return;
+    }
+    configNote(t('7일 동안 일이 없는 작업자는 저절로 종료됩니다.', 'A worker without a task for 7 days ends by itself.'));
+    setText(dotConfigDetail, t('요청한 모델 ' + (w?.model || '-') + ' · 추론 수준 ' + (w?.effort || '-') + '. 실제로 그 값으로 실행 중인지는 마당이 확인하지 못합니다.',
+        'Requested model ' + (w?.model || '-') + ' · reasoning level ' + (w?.effort || '-') + '. Madang cannot verify what actually runs.'));
+    dotConfigLead.hidden = w?.controlledBy !== 'lead';
+    setText(dotConfigLead, t('이 작업이 끝날 때까지 리드는 이 작업자에게 일을 보낼 수 없습니다.', 'Until this task ends, the lead cannot send work to this worker.'));
+  }
+  // Who sets something for the choice has made it.
+  function setDot(field, value) {
+    now.draft.suggest = false;
+    if (now.draft.dot?.kind === 'spawn') now.draft.dot[field] = value;
+    controls();
+  }
+  dotModel?.addEventListener('change', () => setDot('model', dotModel.value));
+  dotScope?.addEventListener('input', () => { now.draft.suggest = false; now.draft.scope = dotScope.value; paintDotScope(false); updateSubmit(); });
+  // Enter goes on to the task instead of sending it.
+  dotScope?.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    body.focus();
+  });
+  dotEffort?.addEventListener('change', () => setDot('effort', dotEffort.value));
+
+  const rowChecked = row => row.exclusive !== undefined ? dotMatches(row.exclusive) : row.ids.every(id => now.draft.selected.has(id));
+  const rowHidden = row => row.disabled && !row.pinned && !showUnavailable && !rowChecked(row) && !row.ids.some(id => now.draft.selected.has(id));
+
+  let partSeq = 0;
+  function makeGroup() {
+    const group = create('div'), head = create('div'), title = create('h3'), meta = create('span'), said = create('span'), idle = button(() => endIdle(group.dataset.dot));
+    const note = create('p'), list = create('div');
+    group.className = 'target-group';
+    group.setAttribute('role', 'group');
+    head.className = 'target-group-head';
+    title.id = 'target-group-' + (++partSeq);
+    meta.className = 'target-group-meta';
+    note.className = 'target-group-note';
+    list.className = 'target-list';
+    idle.className = 'quiet small target-act target-idle';
+    idle.dataset.write = 'true';
+    meta.append(said);
+    head.append(title, meta, idle);
+    group.setAttribute('aria-labelledby', title.id);
+    group.append(head, note, list);
+    group.parts = { title, meta, said, idle, note, list };
+    return group;
+  }
+  function updateGroup(group, item) {
+    const { title, meta, said, idle, note, list } = group.parts;
+    group.dataset.kind = item.kind;
+    note.classList.toggle('sr', !!item.noteQuiet);
+    if (item.key.startsWith('dot:')) group.dataset.dot = item.key.slice(4);
+    else delete group.dataset.dot;
+    setText(title, item.title);
+    if (item.titleHint) title.title = item.titleHint;
+    else title.removeAttribute('title');
+    if (item.noteId) note.id = item.noteId;
+    else note.removeAttribute('id');
+    group.dataset.quiet = String(!!item.quiet);
+    setText(said, item.meta);
+    meta.dataset.usual = item.usual || '';
+    meta.title = item.metaTitle || '';
+    meta.hidden = !item.meta;
+    const rest = item.idle?.length || 0;
+    idle.hidden = !rest;
+    setText(idle, rest ? t('대기 ' + rest + '명 끝내기', 'End ' + rest + ' idle') : '');
+    setText(note, item.note);
+    note.hidden = !item.note;
+    if (item.noteTitle) note.title = item.noteTitle;
+    else note.removeAttribute('title');
+    sync(list, item.rows, row => row.key, makeRow, updateRow);
+    // A group folds with its rows.
+    const hidden = item.rows.every(rowHidden) && (item.noteQuiet || !item.note);
+    if (group.hidden !== hidden) group.hidden = hidden;
+  }
+
+  function makeRow() {
+    const row = create('div'), label = create('label'), input = create('input'), name = create('span'), facts = create('ul');
+    const menu = create('button'), panel = create('div'), manage = create('span');
+    row.className = 'target-row';
+    label.className = 'target';
+    input.type = 'checkbox';
+    name.className = 'target-name';
+    facts.className = 'target-facts';
+    const acts = create('span');
+    acts.className = manage.className = 'target-acts';
+    // Choosing and managing are apart: what can be done to a worker stays behind ⋯.
+    menu.type = 'button';
+    menu.className = 'quiet small target-menu';
+    menu.textContent = '⋯';
+    panel.className = 'target-panel';
+    panel.id = 'target-panel-' + (++partSeq);
+    facts.id = 'target-facts-' + partSeq;
+    menu.setAttribute('aria-controls', panel.id);
+    menu.addEventListener('click', () => {
+      openMenu = openMenu === row.item.key ? '' : row.item.key;
+      paintTargets();
+      controls();
+    });
+    panel.append(manage);
+    row.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || openMenu !== row.item.key) return;
+      event.stopPropagation();
+      openMenu = '';
+      paintTargets();
+      menu.focus({ preventScroll: true });
+    });
+    input.addEventListener('change', () => {
+      const item = row.item;
+      now.draft.suggest = false;
+      if (item?.exclusive) {
+        // A Dot worker row: exclusive, like a radio button, but it can be unticked.
+        if (input.checked) pickDot(item.exclusive);
+        else if (dotMatches(item.exclusive)) now.draft.dot = null;
+      } else {
+        for (const id of row.ids || []) {
+          if (input.checked) now.draft.selected.add(id);
+          else now.draft.selected.delete(id);
+        }
+        // Any ordinary recipient ends a Dot worker choice.
+        if (input.checked) now.draft.dot = null;
+      }
+      paintTargets();
+      controls();
+      // The list has folded over the pressed row: go on from the row that names it.
+      if (targets.hidden) {
+        routes.querySelector('input:checked')?.focus({ preventScroll: true });
+        routes.scrollIntoView({ block: 'nearest' });
+      }
+    });
+    label.append(input, name);
+    row.append(label, facts, acts, menu, panel);
+    row.parts = { label, input, name, facts, acts, menu, panel, manage };
+    return row;
+  }
+  function updateRow(row, item) {
+    const { label, input, name, facts, acts, menu, panel, manage } = row.parts;
+    row.item = item;
+    row.ids = item.ids;
+    row.dataset.kind = item.kind;
+    row.dataset.state = item.state;
+    if (item.flash) row.dataset.flash = 'true';
+    else delete row.dataset.flash;
+    const checked = rowChecked(item);
+    input.checked = checked;
+    input.value = item.ids.length ? item.ids.join(' ') : item.key;
+    if (item.exclusive !== undefined) input.dataset.exclusive = 'true';
+    else delete input.dataset.exclusive;
+    input.dataset.unavailable = String(item.disabled);
+    const actions = (item.actions || []).filter(Boolean), managing = item.manage || [];
+    for (const [box, list] of [[acts, actions], [manage, managing]]) sync(box, list, action => action.key || 'main', () => {
+      const act = button(() => act.action.run());
+      act.className = 'quiet small target-act';
+      return act;
+    }, (act, action) => {
+      act.action = action;
+      setText(act, action.text);
+      act.dataset.write = String(!!action.write);
+      if (action.key) act.dataset.act = action.key;
+      // Several rows carry the same words, so each button also says whose it is.
+      act.setAttribute('aria-label', action.key ? action.text + ' · ' + item.text : action.text);
+    });
+    acts.hidden = !actions.length;
+    menu.hidden = !managing.length;
+    row.dataset.menu = String(!menu.hidden);
+    const shown = !menu.hidden && openMenu === item.key;
+    panel.hidden = !shown;
+    menu.setAttribute('aria-expanded', String(shown));
+    menu.setAttribute('aria-label', t(item.text + ' 관리', 'Manage ' + item.text));
+    const hidden = rowHidden(item);
+    if (row.hidden !== hidden) row.hidden = hidden;
+    setText(name, item.text);
+    if (item.title) label.title = item.title;
+    else label.removeAttribute('title');
+    sync(facts, item.facts, fact => fact.key, () => create('li'), (li, fact) => {
+      setText(li, fact.text);
+      li.dataset.tone = fact.tone || '';
+      if (fact.title) li.title = fact.title;
+      else li.removeAttribute('title');
+    });
+    facts.hidden = !item.facts.length;
+    const described = [item.facts.length ? facts.id : '', item.describedBy || ''].filter(Boolean).join(' ');
+    if (described) input.setAttribute('aria-describedby', described);
+    else input.removeAttribute('aria-describedby');
+  }
+
+  function lockTargets(locked) {
+    paintRoutes();
+    for (const input of routes.querySelectorAll('input')) input.disabled = locked;
+    const sending = now.draft.mode === 'send' && !now.draft.link;
+    for (const input of targets.querySelectorAll('input')) {
+      input.disabled = locked || !sending || input.dataset.unavailable === 'true';
+    }
+    // A worker row's own button (answer its question, go to its task) works whatever the draft is.
+    for (const b of targets.querySelectorAll('.target-act')) b.disabled = locked || (b.dataset.write === 'true' && (!now.fresh || !directsDots()));
+    paintDotConfig(locked);
+  }
+  function clearTargets() {
+    targets.replaceChildren();
+    listOpen = false;
+    openMenu = '';
+    moreTargets.hidden = true;
+  }
+  function paintTargets() {
+    if (!now.room) return;
+    const groups = targetGroups();
+    const rows = groups.flatMap(g => g.rows);
+    const folded = rows.filter(row => row.disabled && !row.pinned).length;
+    const none = rows.length > 0 && rows.every(row => row.disabled);
+    sync(targets, groups, g => g.key, makeGroup, updateGroup,
+      t('받는 대상이 없습니다. PC에서 에이전트를 켜거나 Dot을 연결하세요.',
+        'No recipients yet. Turn on an agent on the PC or connect a Dot.'));
+    moreTargets.hidden = !folded;
+    moreTargets.setAttribute('aria-expanded', String(showUnavailable));
+    setText(moreTargets, (showUnavailable ? t('선택 불가 ' + folded + '개 숨기기', 'Hide ' + folded + ' unavailable')
+      : t('선택 불가 ' + folded + '개 보기', 'Show ' + folded + ' unavailable')) +
+      (none && !showUnavailable ? t(' · 지금 고를 대상 없음', ' · none available now') : ''));
+    paintRoutes();
+  }
+
+  return {
+    handoverTargets, lightUp, dotSays, suggestDot, dotReady, dropUnusable, pickDot, addTo, nextFor, goOn, asIs, dotScopeOf, scopeReady, foldScope,
+    checkScope, lock: lockTargets, clear: clearTargets, paint: paintTargets
+  };
+}

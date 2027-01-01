@@ -1,0 +1,117 @@
+// The words more than one part uses: names of places, states and actions, and what an error code of the server means to the owner.
+function createWords({ dom, trust }) {
+  const { EN, t, serverText, localize, codeText, clock } = dom;
+
+  const deviceText = code => trust?.text(code) || '';
+  // Display name of a room member; ids stay the identity in every request. The owner's
+  // protocol label 'pc' reads as the owner themself; agent names and ids are untouched.
+  const OWNER = 'pc';
+  const ME = t('나', 'You');
+  // A Dot worker or the Dot's own control identity (server-issued IDs): never a compose recipient, named briefly.
+  const DOT_AGENT = /^d[rsw][0-9a-f]{24}$/;
+  // Places on the owner's PC come from errors.js (window.madangPlaces), one copy for the whole console.
+  const PLACES = window.madangPlaces || {};
+  const place = (key, ko, en) => PLACES[key]?.text || t(ko, en);
+  const DOT_WHERE = place('dot', '이 PC 설정 → Dot', 'This PC settings → Dot');
+  const DOT_SWITCH = place('dotSwitch', 'Dot 사용', 'Use this Dot');
+  // Live-room names, as the docs name them.
+  const INBOX_NAME = t('받은 일', 'Inbox'), FULL_HISTORY = t('전체 기록', 'Full history');
+  const PARTICIPANTS_NAME = t('참여자', 'Participants');
+  const EXCERPT_HINT = t('이전 지시와 결과 앞부분을 그대로 옮깁니다. 요약하지 않습니다.',
+    'Copies the start of the earlier instruction and result as is. Nothing is summarized.');
+  const SECURITY_WHERE = place('security', '이 PC 설정 → 보안과 기기', 'This PC settings → Security and devices');
+  const ROLE_WHERE = t('‘' + DOT_SWITCH + '’ 스위치는 서버를 만든 PC의 ' + DOT_WHERE + '에 있습니다. 작업 콘솔에서는 바꿀 수 없습니다.',
+    'The ‘' + DOT_SWITCH + '’ switch is in ' + DOT_WHERE + ' on the PC that created the server. It can’t be changed in the work console.');
+  const labels = new Map(localize([
+    ['send', '지시 보내기', 'Send instruction'], ['note', '메모 남기기', 'Leave a note'], ['answer', '답변', 'Answer'],
+    ['replace', '지시 교체', 'Replace instruction'], ['withdraw', '철회', 'Withdraw'], ['accept', '수락', 'Accept'],
+    ['resume', '이어서 지시', 'Continue'], ['fork', '대화 분기', 'Branch conversation']
+  ]));
+  const states = new Map(localize([
+    ['awaiting', '작업 시작 승인 대기', 'Waiting for approval to start'], ['started', '실행 중', 'Running'],
+    ['claimed', 'PC 수신', 'Received by PC'], ['uncertain', '실행 여부 확인 필요', 'Check whether it ran'],
+    ['blocked', '진행 보류', 'Blocked'], ['question', '질문 도착', 'Question received'], ['expired', '만료 · 실행 안 됨', 'Expired · not run'],
+    ['cancelled', '취소됨', 'Cancelled'], ['webhook', '호출 전달됨', 'Call delivered'],
+    ['pc_wait', 'PC 연결 대기', 'Waiting for the PC to connect'], ['rejected', '호출 거부', 'Call rejected'],
+    ['dropped', '전달 중단', 'Delivery stopped'], ['queued', '전달 대기', 'Queued'], ['sent', '전송됨', 'Sent'],
+    ['delivered', '전달됨', 'Delivered'], ['unread', '에이전트가 아직 읽지 않음', 'Not read by the agent yet'], ['accepted', '수락됨', 'Accepted'], ['pending', '대기 중', 'Pending'],
+    ['answered', '답변됨', 'Answered'], ['withdrawn', '철회됨', 'Withdrawn'],
+    ['superseded', '교체됨', 'Replaced'], ['failed', '실패', 'Failed'], ['done', '완료', 'Done']
+  ]));
+  const stateText = m => states.get(String(m.state || '').toLowerCase()) || m.state || '';
+  // A Dot that does not answer, said once for the Dot and always in the place of something else, so that nothing moves.
+  // That it is back shows by itself here: its work goes on.
+  const { read: readNote, line: noteLine, advice: whatToDo, when } = window.madangDotNote;
+  const noteOf = n => n?.state === 'back' ? null : readNote(n);
+  // On the button, where it takes the place of the two counts and may not be longer than they are.
+  const DOT_SHORT = new Map(localize([['silent', '답 없음', 'no answer'], ['checking', '확인 중', 'checking'], ['unreachable', '연결 문제', 'no signal']]));
+  const noteAdvice = n => whatToDo(n) + (n.waiting ? t(' 기다리는 일은 Dot이 답하면 차례로 시작합니다.', ' What waits starts by itself, one after the other, once the Dot answers.') : '');
+  // The names both pages share (language.js).
+  const WORDS = window.madangWords, EFFORT_NAMES = new Map(Object.entries(WORDS.effort));
+  const effortName = e => EFFORT_NAMES.has(e) ? (EN ? EFFORT_NAMES.get(e) : EFFORT_NAMES.get(e) + ' (' + e + ')') : e;
+  // ChatGPT had no place for its start. Madang asks again when another worker of the Dot ends, and now and then.
+  const seatText = w => t('빈자리를 기다림 · 늦어도 ' + clock(w.seat) + '에 다시 시도', 'Waits for a free place · tries again by ' + clock(w.seat));
+  // The Dot itself does not answer (dot/silent.ts on the server). dotGroup() says why, once for the Dot.
+  const silentText = () => t('Dot의 답을 기다림', 'Waits for the Dot to answer');
+  // A PC keeps a record of its own for each room. When that is damaged or cannot be written, nothing runs there.
+  const unreadableText = () => t('PC가 이 방의 기록을 쓸 수 없어 일이 멈춰 있습니다. 그 PC의 이 PC 설정 → 개요에 고치는 방법이 있습니다.',
+    'The PC cannot use its record of this room, so work here has stopped. This PC settings → Overview on that PC says how to fix it.');
+  // Its turn in ChatGPT has ended, and no DONE has come (src/dot/quiet.ts).
+  const stoppedText = w => w.neverStarted ? t('시작하자마자 끝남', 'Ended as it started') : t('완료 보고 없이 멈춤', 'Stopped without a final report');
+  // Why nothing can be added to what a worker is at, and what to do instead: by the server's reason (NoAddition, src/dot/look.ts).
+  const NO_ADDITION = new Map(localize([
+    ['asks', '답을 기다리는 중입니다. 덧붙일 말은 답에 함께 쓰세요.', 'It waits for an answer. Write what you want to add with your answer.'],
+    ['parts', '맡긴 일을 기다리는 중입니다. 리드가 다시 일하면 덧붙일 수 있습니다.', 'It waits for its parts. You can add to it once the lead is at work again.'],
+    ['lead', '리드의 답을 기다리는 중입니다. 덧붙일 말은 리드가 다시 일할 때 리드에게 하세요.', 'It waits for its lead. Tell the lead what to add once that is at work again.'],
+    ['none', '지금은 덧붙일 수 있는 일이 없습니다. 다음 일로 맡기세요.', 'There is no task to add to now. Give it as the next task.'],
+    ['lost', '덧붙인 글을 받지 못하는 상태입니다. 상태를 묻거나, 끝내고 새 작업자에게 맡기세요.', 'It would not get an addition. Ask for its status, or end it and use a new worker.'],
+    ['starting', '확인 작업자가 시작하는 중입니다. 시작이 확인되면 덧붙일 수 있습니다.', 'The worker that checks the result is starting. You can add to it once it has started.'],
+    ['managed', '리드가 관리하는 일입니다. 덧붙일 말은 그 리드에게 하세요.', 'A lead manages this task. Tell that lead what to add.'],
+    ['device', '이 기기로는 덧붙일 수 없습니다. ‘작업 지시와 승인’ 권한이 있는 기기를 쓰세요.', 'This device cannot add to a task. Use one with ‘Assign and approve’.']
+  ]));
+  // What an addition was written for is over.
+  const WORK_OVER = t('하던 일이 그사이 끝났거나 바뀌었습니다. 지금 일하는 작업자를 고르거나 새 일로 맡기세요.', 'What it was doing has ended or changed meanwhile. Choose a worker that is at work now, or give it as a new task.');
+
+  // What became of a task sent without a scope (room.dotRequests), by the id of its instruction.
+  const REQUESTS = new Map(localize([
+    ['describing', '지시를 정리하는 중', 'Working out the request'], ['described', '시작함', 'Started'], ['question', '질문', 'Question'],
+    ['needs_permission', '권한이 모자랍니다', 'Not enough permission'], ['unreadable', '정리하지 못했습니다', 'Could not work it out'],
+    ['failed', '시작하지 못했습니다', 'Could not start']
+  ]));
+  const NEEDS = new Map(localize([['read', '읽기', 'Read'], ['run', '실행', 'Run commands'], ['edit', '수정', 'Edit files']]));
+  const requestText = r => REQUESTS.get(r.state === 'refused' ? r.reason : r.state) || REQUESTS.get('unreadable');
+  // Madang's own word where the Dot gave none.
+  const noAnswer = code => code === 'dot_no_answer' || code === 'dot_unreachable' ? codeText(code) : '';
+
+  // Tasks whose worker leads (room.dotTeams), and the parts of them it had other agents do.
+  const PART_STATES = new Map(localize([
+    ['waiting', '시작 전', 'Not started yet'], ['working', '작업 중', 'Working'], ['done', '끝남', 'Done'], ['question', '질문함', 'Asked'], ['blocked', '막힘', 'Blocked'],
+    ['declined', 'Dot이 받지 않음', 'Declined by the Dot'], ['refused', '시작하지 못함', 'Could not start'], ['ended', '보고 없이 끝남', 'Ended without a report']
+  ]));
+  const WORKER_STATES = new Map(Object.entries(WORDS.worker));
+
+  const expired = t('로그인이 만료됐습니다. 다시 로그인하세요.', 'Your sign-in has expired. Sign in again.');
+  const offline = t('기록을 불러오지 못했습니다. 연결 상태를 확인하고 새로고침하세요.', 'Could not load messages. Check your connection and refresh.');
+  // A refusal of POST dot-worker: the code's own sentence first, never the generic ‘messages changed’ copy. adding: of an addition.
+  function dotRefusal(err, adding = false) {
+    const why = NO_ADDITION.get(err.reason) || (adding && ['worker_changed', 'worker_not_found'].includes(err.code) ? WORK_OVER : '');
+    if (why) return t('덧붙이지 않았습니다. ', 'Nothing was added. ') + why;
+    if (err.code === 'binding_drift') return t('보내는 사이 Dot 연결이나 역할이 바뀌었습니다. 받는 대상을 다시 고르세요.',
+      'The Dot connection or role changed while sending. Pick the target again.');
+    return deviceText(err.code) || codeText(err.code) || (err.status === 409
+      ? t('Dot 작업자 상태가 바뀌었습니다. 목록을 확인한 뒤 다시 고르세요.', 'The Dot worker changed. Check the list and pick again.')
+      : serverText(err.message));
+  }
+  // The setup page belongs to a server installed by commands. One made in This PC settings gets its password there.
+  const setupCommand = t('루트 키가 있는 PC에서 node console-admin.mjs setup을 실행하세요.', 'Run node console-admin.mjs setup on the PC with the root key.');
+
+  const codeOf = err => (err && (err.code || err.message)) || '';
+  const tooMany = t('시도가 너무 많습니다. 잠시 후 다시 시도하세요.', 'Too many attempts. Try again in a moment.');
+
+  return {
+    deviceText, OWNER, ME, DOT_AGENT, place, DOT_WHERE, DOT_SWITCH, INBOX_NAME, FULL_HISTORY, PARTICIPANTS_NAME, EXCERPT_HINT,
+    SECURITY_WHERE, ROLE_WHERE, labels, states, stateText, noteLine, when, noteOf, DOT_SHORT, noteAdvice, WORDS, effortName,
+    seatText, silentText, unreadableText, stoppedText, NO_ADDITION, WORK_OVER, REQUESTS, NEEDS, requestText, noAnswer, PART_STATES, WORKER_STATES, expired, offline,
+    dotRefusal, setupCommand, codeOf, tooMany
+  };
+}

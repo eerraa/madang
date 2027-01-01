@@ -1,0 +1,729 @@
+// The history of the open room: message cards newest first, the reading position, new messages above it, older pages below it, and one
+// task by itself.
+function createTimeline({
+  dom, words, notice, http, record, people, now, fleet, handoff, handoverTargets, handover, nextFor, goOn, writeHash, controls, paintTasks,
+  paintPeople, refresh, act, signedOut
+}) {
+  const { $, t, pcText, LOCALE, localize, date, shortDate, create, setText, sync, redraw, button, whenBack, lastOnly } = dom;
+  const { OWNER, ME, DOT_AGENT, EXCERPT_HINT, NEEDS, states, requestText, noAnswer, expired, offline } = words;
+  const { tell } = notice;
+  const { request } = http;
+  const {
+    find, can, chainOf, rootOf, resultOf, isResult, isAnyResult, ownerText, opening, scopeOf, isProgress, LOOKED, plainMark, standing,
+    confirmed, checkOf, taskMessages, requestOf, partOf, targetOf
+  } = record;
+  const { nameOf, who, firstOf, actionLabel, partsText, memberName, additionText } = people;
+  const app = $('app'), history = $('history'), body = $('body'), taskList = $('tasks');
+
+  const SUPPORTED = ['answer', 'replace', 'accept', 'withdraw', 'resume', 'fork', 'open'];
+  const kinds = new Map(localize([
+    ['INSTRUCTION', '지시', 'Instruction'], ['NOTE', '메모', 'Note'], ['QUESTION', '질문', 'Question'],
+    ['ANSWER', '답변', 'Answer'], ['ACK', '접수', 'Acknowledged'], ['BLOCKED', '진행 보류', 'Blocked'],
+    ['REPORT', '보고', 'Report'], ['DONE', '완료', 'Done'], ['NOTICE', '알림', 'Notice'], ['RELEASE', '종료', 'Released']
+  ]));
+
+  // ---------- history order and reading position ----------
+
+  // The server and every other consumer keep room.messages oldest first. Only the history list
+  // shows them newest first, so the latest message is where the room opens.
+  const newestFirst = list => list.slice().reverse();
+  const articleOf = id => Array.from(history.children).find(node => node.dataset.key === id) || null;
+  // The page (or whatever element ends up scrolling the history) moves; #history itself does not scroll.
+  function scroller() {
+    for (let node = history.parentElement; node && node !== document.body; node = node.parentElement) {
+      const y = getComputedStyle(node).overflowY;
+      if ((y === 'auto' || y === 'scroll') && node.scrollHeight > node.clientHeight) return node;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+  // Where reading starts: under what stays of the sticky bar (on a phone not all of it does), or the top of a scrolling element.
+  function viewTop() {
+    const box = scroller();
+    const own = box === document.scrollingElement || box === document.documentElement ? 0 : box.getBoundingClientRect().top;
+    const bar = app.querySelector(':scope > .bar'), style = bar && getComputedStyle(bar);
+    return Math.max(own, style?.position === 'sticky' ? bar.offsetHeight + parseFloat(style.top) : 0);
+  }
+  // At the top: the newest message is not scrolled past. Readers there stay with the latest.
+  const atTop = () => !history.firstElementChild || history.getBoundingClientRect().top >= viewTop() - 8;
+  // What a reader of older messages is looking at: the focused card if it is in view, else the first card in view.
+  function anchor() {
+    if (!now.room || !history.firstElementChild || atTop()) return null;
+    const top = viewTop(), bottom = window.innerHeight;
+    const seen = node => { const r = node.getBoundingClientRect(); return r.bottom > top && r.top < bottom; };
+    const focused = document.activeElement?.closest?.('#history > article');
+    const node = focused && seen(focused) ? focused
+      : Array.from(history.children).find(n => n.localName === 'article' && n.getBoundingClientRect().bottom > top) || history.lastElementChild;
+    const box = scroller();
+    return node?.dataset.key ? { key: node.dataset.key, offset: node.getBoundingClientRect().top, box, scroll: box.scrollTop } : null;
+  }
+  // The reader may scroll while a snapshot is loading. That move is theirs: only the shift the new content causes
+  // is undone, never their own scroll (which would also move a row out from under a click in progress).
+  function keepReaderScroll(held) {
+    const box = scroller();
+    if (!held || box !== held.box) return held;
+    return { ...held, offset: held.offset - (box.scrollTop - held.scroll) };
+  }
+  function showCard(id) {
+    const article = articleOf(id);
+    if (article) scroller().scrollTop += article.getBoundingClientRect().top - viewTop() - 8;
+  }
+  // Puts the same card back at the same height after the list above it changed.
+  function holdAnchor(held) {
+    const node = held && articleOf(held.key);
+    if (!node) return;
+    const delta = node.getBoundingClientRect().top - held.offset;
+    if (Math.abs(delta) >= 1) scroller().scrollTop += delta;
+  }
+  // Brings the newest message into view under the bar, without animating past a long history.
+  function showNewest(focus = false) {
+    const first = history.firstElementChild;
+    if (!first) return;
+    const box = scroller();
+    const delta = history.getBoundingClientRect().top - viewTop() - 8;
+    if (delta < 0) box.scrollTop += delta;
+    if (focus && first.dataset.key) {
+      first.tabIndex = -1;
+      first.focus({ preventScroll: true });
+    }
+  }
+
+  const compact = new Intl.NumberFormat(LOCALE, { notation: 'compact', maximumFractionDigits: 1 });
+  const exact = new Intl.NumberFormat(LOCALE);
+  const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const percent = (part, whole) => Math.min(100, Math.round(part / whole * 100));
+
+  // Reported token counts only; costs are never estimated here.
+  function usageItems(m) {
+    const u = m.usage;
+    if (!u || typeof u !== 'object' || Array.isArray(u)) return [];
+    const input = tokenCount(u.input), output = tokenCount(u.output), cached = tokenCount(u.cached);
+    const cacheWrite = tokenCount(u.cacheWrite), used = tokenCount(u.context), capacity = tokenCount(u.window);
+    const items = [];
+    const chip = (label, value, extra = '') => items.push({
+      kind: 'chip', text: label + ' ' + compact.format(value) + extra, title: label + ' ' + exact.format(value) + t(' 토큰', ' tokens')
+    });
+    if (input !== null) chip(t('입력', 'Input'), input);
+    if (cached !== null) {
+      const share = input && cached <= input ? ' (' + percent(cached, input) + '%)' : '';
+      chip(t('캐시 적중', 'Cache hits'), cached, share);
+    }
+    if (cacheWrite !== null) chip(t('캐시 기록', 'Cache writes'), cacheWrite);
+    if (output !== null) chip(t('출력', 'Output'), output);
+    if (used !== null && capacity) {
+      const share = percent(used, capacity);
+      items.push({
+        kind: 'context', share,
+        text: t('컨텍스트 ', 'Context ') + compact.format(used) + ' / ' + compact.format(capacity) + ' · ' + share + '%',
+        title: t('컨텍스트 창 ' + exact.format(capacity) + ' 토큰 중 ' + exact.format(used) + ' 토큰 사용',
+          exact.format(used) + ' of ' + exact.format(capacity) + ' context window tokens used')
+      });
+    } else if (used !== null) chip(t('컨텍스트', 'Context'), used);
+    else if (capacity) chip(t('컨텍스트 창', 'Context window'), capacity);
+    return items;
+  }
+
+  function paintUsage(node, m) {
+    const items = usageItems(m);
+    node.hidden = !items.length;
+    redraw(node, items.map(item => {
+      const span = create('span');
+      span.title = item.title;
+      if (item.kind === 'chip') {
+        span.className = 'usage-chip';
+        span.textContent = item.text;
+        return span;
+      }
+      span.className = 'usage-context';
+      span.dataset.level = item.share >= 85 ? 'high' : item.share >= 60 ? 'mid' : 'low';
+      const meter = create('span'), fill = create('span'), label = create('span');
+      meter.className = 'usage-meter';
+      meter.setAttribute('role', 'meter');
+      meter.setAttribute('aria-valuemin', '0');
+      meter.setAttribute('aria-valuemax', '100');
+      meter.setAttribute('aria-valuenow', String(item.share));
+      meter.setAttribute('aria-label', t('컨텍스트 창 사용률', 'Context window use'));
+      fill.style.width = item.share + '%';
+      meter.append(fill);
+      label.textContent = item.text;
+      span.append(meter, label);
+      return span;
+    }));
+  }
+  // The task the page shows by itself: { id: the message asked for, jump: it still has to be brought into view }, or null.
+  let watch = null;
+
+  // What a worker may do and what for, folded: one line that says no more than the text above it leaves open. The same on a task's card.
+  function makeScope() {
+    const box = create('details'), line = create('summary'), whole = create('p');
+    box.className = 'task-scope';
+    line.append(create('strong'), create('span'));
+    box.append(line, whole);
+    return box;
+  }
+  function paintScope(box, m) {
+    const [line, whole] = box.children, [purpose, scope] = m ? scopeOf(m) : ['', ''];
+    box.hidden = !scope;
+    if (!scope) box.open = false;
+    setText(line.firstChild, [t('작업 범위', 'Task scope'), m && NEEDS.get(requestOf(m.id)?.needs)].filter(Boolean).join(' · ') + (purpose && ': '));
+    setText(line.lastChild, purpose);
+    setText(whole, scope);
+  }
+
+  function makeArticle() {
+    const article = create('article'), footer = create('footer');
+    footer.append(document.createTextNode(''));
+    const usage = create('div'), tools = create('div');
+    usage.className = 'usage';
+    usage.hidden = true;
+    tools.className = 'card-tools';
+    tools.hidden = true;
+    const seed = button(() => handoff(article.dataset.key));
+    seed.className = 'quiet small';
+    seed.textContent = t('발췌해 새 대화', 'New from excerpt');
+    seed.title = EXCERPT_HINT;
+    const summarize = button(() => {
+      const result = find(article.dataset.key);
+      const root = result && rootOf(result);
+      if (!root || !can(root, 'resume') || now.busy || now.pending || !now.fresh) return;
+      act(root.id, 'resume');
+      if (now.draft.link?.id !== root.id || now.draft.link.op !== 'resume') return;
+      if (body.value.trim()) return tell(t('쓰던 글을 그대로 두었습니다. 비운 뒤 다시 누르세요.',
+        'Kept what you were writing. Clear it and try again.'));
+      body.value = t('새 대화에 인계할 수 있도록 지금까지의 목표, 확정한 결정, 변경된 파일, 검증 결과와 남은 일을 1,200자 이내로 요약해 주세요. 민감한 정보는 제외하고 파일 변경이나 추가 작업은 하지 마세요.',
+        'Summarize the goal so far, decisions made, files changed, verification results and remaining work in 1,200 characters or fewer, so a new conversation can take over. Leave out sensitive information, and do not change files or do further work.');
+      controls();
+      tell(t('요약 요청 초안 · 보내면 같은 세션에서 요약합니다.', 'Summary request drafted · sending asks the same session.'));
+    });
+    summarize.className = 'quiet small';
+    summarize.textContent = t('요약 요청 작성', 'Draft summary request');
+    summarize.title = t('같은 세션에 인계 요약을 요청하는 초안을 씁니다. 보내기 전에는 아무것도 호출하지 않습니다.',
+      'Drafts a handover-summary request to the same session. Nothing runs until you send it.');
+    // Hand over to another recipient: a draft only, never sent by choosing.
+    const handover = create('details'), handoverName = create('summary'), handoverBox = create('div');
+    const handoverHint = create('p'), handoverList = create('div');
+    handover.className = 'handover';
+    // Not the History view's ‘Handover and cautions’ summary: this only writes a draft here.
+    handoverName.textContent = t('인계 초안 쓰기', 'Write handover draft');
+    handoverBox.className = 'handover-box';
+    handoverHint.className = 'hint';
+    handoverHint.textContent = t('초안만 만듭니다. 보내기 전에는 전송되지 않습니다.', 'Drafts only. Nothing is sent until you press Send.');
+    handoverList.className = 'handover-list';
+    handoverList.setAttribute('role', 'group');
+    handoverList.setAttribute('aria-label', t('인계할 대상', 'Recipient for the handover'));
+    handoverBox.append(handoverHint, handoverList);
+    handover.append(handoverName, handoverBox);
+    const go = button(() => goOn(find(article.dataset.key)?.from));
+    go.className = 'small card-go';
+    tools.append(seed, summarize, go, handover);
+    // Result, the owner's acceptance and checks are separate facts; checks are never implied.
+    const verdict = create('p');
+    verdict.className = 'verdict';
+    verdict.hidden = true;
+    // The server's short Dot report for a failed, rejected or uncertain worker task; plain text only.
+    const report = create('p');
+    report.className = 'dot-report';
+    report.hidden = true;
+    const header = create('header'), line = create('span');
+    const lead = document.createTextNode(''), tail = document.createTextNode('');
+    const ref = button(() => ref.dataset.target && jumpTo(ref.dataset.target));
+    ref.className = 'ref';
+    ref.hidden = true;
+    line.className = 'head-line';
+    line.append(lead, ref, tail);
+    header.append(line);
+    const title = create('strong'), scope = makeScope(), mark = create('p');
+    title.className = 'card-title';
+    mark.className = 'card-mark';
+    // The whole of a long text, or of one Madang wrote for the owner, stays one press away.
+    const sent = create('details'), sentName = create('summary'), sentText = create('pre');
+    sent.className = 'card-sent';
+    sent.hidden = true;
+    sentName.textContent = t('작업자에게 보낸 글', 'Text sent to the worker');
+    sent.append(sentName, sentText);
+    const pre = create('pre'), run = fleet.makeRun();
+    article.append(header, title, pre, sent, scope, mark, run, usage, verdict, report, footer, tools);
+    article.parts = {
+      header, title, pre, scope, mark, run, usage, verdict, report, footer, tools, go, seed, summarize, handover, handoverList, sent, sentName,
+      sentText, head: { lead, ref, tail }
+    };
+    return article;
+  }
+
+  function makeHandoverPick() {
+    const b = button(() => handover(b.closest('article')?.dataset.key, b.dataset.option));
+    b.className = 'small handover-pick';
+    return b;
+  }
+
+  // ‘결과 · 수락 · 검사’ for a DONE the owner can accept or has accepted. The Accept button and the task
+  // panel already say acceptance is the owner's call, so the card names only what happened and stays unverified.
+  function paintVerdict(node, m) {
+    const accepted = String(m.state || '').toLowerCase() === 'accepted';
+    const shown = m.kind === 'DONE' && m.from !== 'pc' && (accepted || can(m, 'accept'));
+    node.hidden = !shown;
+    const parts = shown ? [
+      ['result', t('결과 도착', 'Result arrived')],
+      ...(accepted ? [['accept', t('수락함', 'Accepted by you')]] : []),
+      ['checks', t('미검증', 'Unverified')]
+    ] : [];
+    redraw(node, parts.map(([facet, text]) => {
+      const span = create('span', '', text);
+      span.dataset.facet = facet;
+      return span;
+    }));
+  }
+
+  // Pooled cards are reused across messages: a card without a report is hidden and emptied every time.
+  const DOT_REPORT_STATES = new Set(['failed', 'rejected', 'uncertain']);
+  function paintDotReport(node, m) {
+    const text = typeof m.dotReport === 'string' && DOT_REPORT_STATES.has(String(m.state || '').toLowerCase()) ? m.dotReport.trim() : '';
+    node.hidden = !text;
+    setText(node, noAnswer(text) || (text ? t('Dot 보고: ', 'Dot report: ') + text : ''));
+  }
+
+  // Word on the way, from a worker that has written about the same task since. It is shown small; the last word is not.
+  const LONG = 240;
+
+  function updateArticle(article, m) {
+    const p = article.parts, { header, pre, run, usage, verdict, report, footer, tools } = p;
+    fleet.paintRun(run, m);
+    paintUsage(usage, m);
+    paintVerdict(verdict, m);
+    paintDotReport(report, m);
+    const resumed = m.kind === 'ANSWER' && find(m.replyTo)?.kind === 'INSTRUCTION';
+    const branch = m.kind === 'INSTRUCTION' && typeof m.forkOf === 'string' && m.forkOf !== '';
+    const taken = m.takesOver || '';
+    // Written by a lead for another agent, or for Madang: neither is from the owner or to them.
+    const mine = m.from === OWNER || m.from === 'pc', team = partOf(mine ? m.id : m.replyTo), asks = DOT_AGENT.test(m.from) && m.kind === 'QUESTION' ? partsText(m.body) : '';
+    const kind = asks ? t('맡길 일', 'Parts') : team && mine && m.kind === 'INSTRUCTION' ? t('맡긴 일', 'Part') : taken ? t('확인', 'Check') : branch ? t('분기 지시', 'Branch instruction') : resumed ? t('이어서 지시', 'Continued instruction') : mine && m.kind === 'REPORT' ? t('메모', 'Note')
+      : m.addition ? t('덧붙임', 'Addition') : kinds.get(m.kind) || m.kind;
+    article.dataset.thread = branch ? 'fork' : resumed ? 'resume' : '';
+    // The message this one answers or branches from sits further down in newest-first order: a link jumps to it.
+    const refId = taken ? chainOf(m).id : branch ? m.forkOf : m.replyTo || '';
+    const refLead = taken ? t(' · 첫 지시 ', ' · first instruction ') : branch ? t(' · 분기 원본 ', ' · branched from ')
+      : m.replyTo ? (resumed ? t(' · 이어간 대화 ', ' · continues ') : t(' · 답글 원본 ', ' · reply to ')) : '';
+    // Local PC results keep their own conversation tools: a new conversation from an excerpt and a summary request.
+    const handoffable = isResult(m) && !targetOf(m.from).barred;
+    p.seed.hidden = !handoffable;
+    p.summarize.hidden = !handoffable || !can(rootOf(m), 'resume') || resultOf(rootOf(m)) !== m;
+    p.seed.setAttribute('aria-label', t('발췌해 새 대화 · ', 'New from excerpt · ') + (kinds.get(m.kind) || m.kind) + ' #' + m.id);
+    const progress = isProgress(m), own = m.kind === 'INSTRUCTION' && !taken && !asks;
+    const whole = own ? ownerText(m) : mine ? m.body : pcText(m.body);
+    const folded = progress ? whole.length > LONG : own && (whole.trim().length > 2 * LONG || whole.trim().split('\n').length > 12);
+    const [title, few] = !folded ? ['', whole] : own ? opening(whole) : ['', whole.slice(0, LONG - 40).trimEnd() + '…'];
+    article.dataset.weight = progress ? 'progress' : '';
+    const sure = m.kind === 'DONE' && confirmed(m), stands = m.kind === 'DONE' ? standing(m) : m;
+    const anyResult = isAnyResult(m) && !progress && (sure || stands === m && !find(m.replyTo)?.takenOverBy);
+    const options = anyResult ? handoverTargets(m) : [];
+    p.handover.hidden = !options.length;
+    if (!options.length) p.handover.open = false;
+    sync(p.handoverList, options, o => o.key, makeHandoverPick, (b, o) => {
+      b.dataset.option = o.key;
+      setText(b, '→ ' + o.text);
+      b.setAttribute('aria-label', t(o.text + '에게 보낼 인계 초안 쓰기 · #' + m.id + '에서', 'Write a handover draft for ' + o.text + ' · from #' + m.id));
+    });
+    const next = anyResult && m.kind === 'DONE' && DOT_AGENT.test(m.from) && !team ? nextFor(m.from) : null;
+    p.go.hidden = !next;
+    setText(p.go, next?.text || '');
+    p.go.setAttribute('aria-label', p.go.textContent + ' · #' + m.id);
+    const empty = p.go.hidden && p.seed.hidden && p.summarize.hidden && p.handover.hidden;
+    if (tools.hidden !== empty) tools.hidden = empty;
+    const time = Number.isFinite(m.at) ? ' · ' + shortDate(m.at) : '';
+    // Reads as one line: ‘You → Work agent · Instruction #12 · reply to #9 · date’.
+    const { lead, ref, tail } = p.head;
+    const leadText = (taken ? t('마당', 'Madang') : !team ? who(m.from) : mine ? nameOf(team.lead) : memberName(team, m.from)) + ' → ' + (asks ? t('마당', 'Madang') : !team ? who(m.to) : mine ? memberName(team, m.to) : nameOf(team.lead)) + ' · ' + kind + ' #' + m.id + refLead;
+    if (lead.data !== leadText) lead.data = leadText;
+    if (tail.data !== time) tail.data = time;
+    ref.dataset.target = refId;
+    ref.hidden = !refId;
+    setText(ref, refId ? '#' + refId : '');
+    if (refId) ref.setAttribute('aria-label', t('#' + refId + ' 메시지로 이동', 'Go to #' + refId));
+    // Agent IDs and the whole date stay on hover, with the same owner name as the header.
+    const from = m.from === OWNER ? ME : m.from, to = m.to === OWNER ? ME : m.to;
+    header.title = [who(m.from) !== from || who(m.to) !== to ? from + ' → ' + to : '', Number.isFinite(m.at) ? date.format(m.at) : ''].filter(Boolean).join(' · ');
+    // The scope line is apart from what the owner wrote, and the word that a check begins its report with (dot/look.ts,
+    // REPLACES) from the report. What the one that checks was told, its scope line included, is one press away.
+    const later = m.kind === 'DONE' && !!find(m.replyTo)?.takesOver, mark = later ? LOOKED.exec(m.body) : plainMark(m);
+    p.title.hidden = !title;
+    setText(p.title, title);
+    setSaid(pre, asks ? asks : taken ? CHECKING : mark ? m.body.slice(mark[0].length) || m.body : few, !mine && !asks);
+    p.sent.hidden = !taken && !folded;
+    if (p.sent.hidden) p.sent.open = false;
+    setText(p.sentName, folded ? t('전체 보기', 'Show all of it') : t('작업자에게 보낸 글', 'Text sent to the worker'));
+    setText(p.sentText, taken ? m.body : folded ? whole : '');
+    paintScope(p.scope, own ? m : null);
+    p.mark.hidden = !mark;
+    setText(p.mark, !mark ? '' : !later ? t('바꾼 것 없음', 'Changed nothing')
+      : (mark[1] ? stands === m ? t('확인 결과: 고칠 것 없음', 'Check: nothing to fix')
+        : t('확인 결과: 고칠 것이 없어 #' + stands.id + ' 결과를 그대로 둠', 'Check: nothing to fix, so result #' + stands.id + ' stands')
+        : t('확인 결과: 고친 것이 있음', 'Check: something was fixed')) + (mark[2] ? t(' · 돌리지 못한 검사 있음', ' · some checks could not run') : ''));
+    // What became of a request that did not start says more than how its control ended.
+    // A result that is being checked, or that the check put right, is not the last word, neither at the task nor at its report.
+    const asked = requestOf(m.id), checked = CHECKS.get(checkOf(m.kind === 'DONE' ? m.replyTo : m.id));
+    const state = checked ? checked : asked && asked.state !== 'described' ? requestText(asked)
+      : m.addition ? additionText(m) : states.get(m.state?.toLowerCase()) || m.state || '';
+    if (footer.firstChild.data !== state) footer.firstChild.data = state;
+    sync(footer, m.actions, action => action,
+      action => button(() => act(m.id, action)),
+      (node, action) => {
+        const supported = SUPPORTED.includes(action);
+        const label = supported ? actionLabel(m, action) : t('지원하지 않는 작업', 'Unsupported action');
+        node.dataset.unsupported = String(!supported);
+        node.dataset.action = action;
+        setText(node, label);
+        node.setAttribute('aria-label', label + ' · ' + kind + ' #' + m.id);
+      });
+  }
+
+  // ---------- one task by itself: its card and everything said about it ----------
+
+  // The server sends the whole of the task asked for, however old it is, with what can be done about it now.
+  const taskView = $('task-view');
+  let backTo = null; // where the reader was in the room
+  // Another room opens at its newest message, or at the task the address names; unread counts belong to the room they came from.
+  function openHistoryAt(task) {
+    watch = task ? { id: task, jump: true } : null;
+    dropOlder();
+    backTo = null;
+    only = '';
+    seenTo = null;
+    unseen = 0;
+    paintLatest();
+    clearHistory();
+  }
+  function lockHistory(off) {
+    // Links between messages only move the view, so they stay usable on view-only devices.
+    for (const b of history.querySelectorAll('article button:not(.ref):not([data-action="open"])')) {
+      b.disabled = off || b.dataset.unsupported === 'true';
+    }
+  }
+  function clearHistory() {
+    history.textContent = t('불러오는 중…', 'Loading…');
+    if (historyEnd) historyEnd.hidden = true;
+    taskView.hidden = onlyLine.hidden = true;
+  }
+  function openTask(id = '') {
+    if (!id && !watch) return;
+    if (id && !watch) backTo = { top: scroller().scrollTop, key: document.activeElement?.closest?.('.task, #history > article')?.dataset.key || '' };
+    watch = id ? { id, jump: true } : null;
+    writeHash();
+    if (now.room) {
+      paintMessages();
+      controls();
+      if (id) arriveAtTask();
+      else if (backTo) {
+        scroller().scrollTop = backTo.top;
+        const card = [...taskList.children, ...history.children].find(x => x.dataset.key === backTo.key);
+        (card?.querySelector('button:not([hidden]):not(:disabled)') || card)?.focus({ preventScroll: true });
+        backTo = null;
+      }
+    }
+    refresh();
+  }
+  // Brings the message asked for into view, with the card above it where both fit.
+  function arriveAtTask() {
+    const article = watch?.jump && articleOf(watch.id);
+    if (!article) return;
+    watch.jump = false;
+    const box = scroller(), to = node => { box.scrollTop += node.getBoundingClientRect().top - viewTop() - 8; };
+    to(taskView);
+    if (article.getBoundingClientRect().top > window.innerHeight * .6) to(article);
+    article.dataset.flash = 'true';
+    setTimeout(() => { delete article.dataset.flash; }, 2000);
+    article.tabIndex = -1;
+    article.focus({ preventScroll: true });
+  }
+  $('task-view-back').addEventListener('click', () => openTask());
+  function paintView() {
+    taskView.hidden = !watch;
+    taskView.parentElement.classList.toggle('one-task', !!watch);
+    if (!watch) return;
+    const first = taskMessages(watch.id).find(m => m.kind === 'INSTRUCTION');
+    setText($('task-view-title'), t('작업 #', 'Task #') + (first?.id || watch.id));
+  }
+
+  // ---------- what one participant wrote and was sent ----------
+
+  // only: whose messages the history shows by themselves, or ''. Those of a check go with the worker whose result it is about,
+  // and a part that a lead gave out is the lead's as well, as its card says. Only what is loaded is gone through, and the line above it
+  // says so: the server is asked for nothing.
+  const onlyLine = $('history-only'), [onlyText, onlyAll] = onlyLine.children;
+  let only = '', cameFrom = null; // the name that was pressed, and where the reader was then
+  function shown() {
+    if (watch) return taskMessages(watch.id);
+    if (!only) return now.room.messages;
+    const name = who(only), known = new Map([[undefined, false]]), is = id => known.get(id) ?? known.set(id, who(id) === name || who(firstOf(id)) === name).get(id);
+    return now.room.messages.filter(m => is(m.from) || is(m.to) || is(partOf(m.from === OWNER ? m.id : m.replyTo)?.lead));
+  }
+  // Pressing the same name again shows all of them, as the button on that line does.
+  function showOnly(id, name) {
+    if (!now.room) return;
+    const same = only && who(only) === who(id);
+    if (watch) openTask();
+    only = same ? '' : id;
+    cameFrom = same ? null : { name, top: scroller().scrollTop };
+    paintOnly();
+    if (same) return;
+    scroller().scrollTop += onlyLine.getBoundingClientRect().top - viewTop() - 8;
+    onlyAll.focus({ preventScroll: true });
+  }
+  onlyAll.addEventListener('click', () => {
+    only = '';
+    paintOnly();
+    scroller().scrollTop = cameFrom.top;
+    cameFrom.name.focus({ preventScroll: true });
+    // The card of a finished task is gone, and the pressed name with it.
+    if (document.activeElement !== cameFrom.name) showNewest(true);
+  });
+  function paintOnly() {
+    paintMessages();
+    paintPeople();
+    controls();
+  }
+
+  function jumpTo(id) {
+    const article = articleOf(id);
+    if (!article) return openTask(id);
+    article.tabIndex = -1;
+    const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    article.scrollIntoView({ block: 'center', behavior: still ? 'auto' : 'smooth' });
+    article.focus({ preventScroll: true });
+  }
+
+  const CHECKING = t('확인 작업자가 결과를 지시와 대조하고 고칩니다.', 'A worker holds the result against the task and fixes it.');
+  const CHECKS = new Map(localize([['waits', '확인 작업자가 보는 중', 'Being checked'], ['changed', '확인 작업자가 고침', 'Corrected in the check'], ['same', '확인 작업자: 고칠 것 없음', 'Checked: nothing to fix']]));
+  // A text of an agent, in which a link to a ChatGPT conversation can be opened. No other address becomes one.
+  const CHAT = /https:\/\/chatgpt\.com\/[\w\-.~%/?#=&+:@]*[\w\-~%/=&+]/g;
+  function setSaid(node, text, links) {
+    if (node.textContent === text) return;
+    const parts = [];
+    let at = 0;
+    for (const found of links ? text.matchAll(CHAT) : []) {
+      const a = create('a', '', found[0]);
+      a.href = found[0];
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      parts.push(text.slice(at, found.index), a);
+      at = found.index + found[0].length;
+    }
+    node.replaceChildren(...parts, text.slice(at));
+  }
+
+  // Full history (history.js) is for approver devices; without it the room's own messages are the record.
+  const historyOpen = () => typeof window.madangHistory?.openRoom === 'function' && window.madangHistory.allowed?.() === true;
+  function openHistory(room) {
+    if (!room || !historyOpen()) return tell(t('전체 기록은 ‘작업 지시와 승인’ 기기에서만 열 수 있습니다.',
+      'Only a device with ‘Assign and approve’ can open the full history.'));
+    fleet.hide(false);
+    window.madangHistory.openRoom(room);
+  }
+
+  // ---------- newest-first history: new-message jump and the start-of-room marker ----------
+
+  // seenTo: the number of the newest message shown in this room (null until the room's first snapshot).
+  // unseen: messages from others that arrived above a reader of older history.
+  let seenTo = null, unseen = 0, watching = 0;
+  const latestButton = $('history-latest'), latestText = $('history-latest-text'), historyEnd = $('history-end');
+  function paintLatest() {
+    if (!latestButton) return;
+    const show = unseen > 0 && !!now.room;
+    if (show) {
+      setText(latestText, t('새 메시지 ' + unseen + '개', unseen === 1 ? '1 new message' : unseen + ' new messages'));
+      // Sticks just under the sticky bar while the reader is further down.
+      const page = scroller() === (document.scrollingElement || document.documentElement);
+      latestButton.parentElement.style.top = ((page ? viewTop() : 0) + 8) + 'px';
+    }
+    latestButton.hidden = !show;
+  }
+  latestButton?.addEventListener('click', () => {
+    unseen = 0;
+    paintLatest();
+    showNewest(true);
+  });
+  // Single-column screens put the long message box above the history. The bar's spare row offers
+  // one tap down to the newest message and one back to the message box; both only move the view.
+  $('jump-latest')?.addEventListener('click', () => {
+    unseen = 0;
+    paintLatest();
+    scroller().scrollTop += (onlyLine.hidden ? history : onlyLine).getBoundingClientRect().top - viewTop() - 8;
+    const first = history.firstElementChild;
+    if (first?.dataset.key) {
+      first.tabIndex = -1;
+      first.focus({ preventScroll: true });
+    }
+  });
+  $('jump-compose')?.addEventListener('click', () => {
+    body.scrollIntoView({ block: 'center' });
+    body.focus({ preventScroll: true });
+  });
+  // Reaching the newest message by any means clears the count. Scroll events do not bubble; capture sees them all.
+  window.addEventListener('scroll', () => {
+    if (!unseen || watching) return;
+    watching = requestAnimationFrame(() => {
+      watching = 0;
+      if (unseen && atTop()) {
+        unseen = 0;
+        paintLatest();
+      }
+    });
+  }, { passive: true, capture: true });
+  // How many messages the page asks for each time. Older ones are asked for once, a page at a time, and kept while the room is open:
+  // { list: message by id, oldest, more, names, gaps }, or null. gaps: where more came at once than one answer holds, { after, before },
+  // the ids of the messages on both sides. What lies between is asked for when it is wanted.
+  const SIZES = [20, 50, 100], sizeBox = $('history-size'), numberOf = id => Number(String(id).slice(1));
+  let pageSize = 20, older = null;
+  const olderReads = lastOnly();
+  try { pageSize = SIZES.find(n => String(n) === localStorage.getItem('madang.console.page')) || 20; } catch { /* No storage. */ }
+  sizeBox.value = String(pageSize);
+  sizeBox.addEventListener('change', () => {
+    pageSize = Number(sizeBox.value);
+    try { localStorage.setItem('madang.console.page', sizeBox.value); } catch { /* No storage. */ }
+    dropOlder();
+    if (now.room) now.room.oldest = null; // Start over: nothing of the last answer is kept beside the new one.
+    refresh();
+  });
+  const roomPath = () => 'room?job=' + encodeURIComponent(now.job) + '&limit=' + pageSize + (watch ? '&task=' + watch.id : '');
+  // An instruction or answer that has not ended, a question that is open and a result that waits for the owner's word: another tab or a worker may
+  // change these.
+  const ENDED = new Set(['done', 'accepted', 'withdrawn', 'superseded', 'cancelled', 'expired', 'failed', 'rejected', 'dropped']);
+  const canChange = m => m.canChange ?? (!!m.reviewPending || can(m, 'answer') || can(m, 'accept') || !!m.state && !ENDED.has(m.state));
+  // What can be done about an old message is shown with its task, which is asked for anew.
+  const asOld = m => ({ ...m, canChange: canChange(m), actions: ['INSTRUCTION', 'DONE', 'REPORT', 'QUESTION', 'BLOCKED', 'ANSWER'].includes(m.kind) ? ['open'] : [] });
+  function withOlder(next) {
+    if (!older) return next;
+    const here = new Set(next.messages.map(m => m.id));
+    for (const id of here) older.list.delete(id);
+    next.messages = [...next.messages, ...older.list.values()].sort((a, b) => numberOf(a.id) - numberOf(b.id));
+    return Object.assign(next, { oldest: older.oldest, more: older.more, names: { ...older.names, ...next.names } });
+  }
+  // What a new answer no longer holds stays for someone who reads further down, reads one participant's or has asked for older ones.
+  function leftOut(next, reading) {
+    if (!now.room?.oldest || !older && (!reading && !only || watch)) return null;
+    const here = new Set(next.messages.map(m => m.id));
+    return now.room.messages.filter(m => !here.has(m.id) && numberOf(m.id) >= numberOf(now.room.oldest));
+  }
+  // A result goes with the instruction it answers.
+  function changeable(next, reading) {
+    const kept = leftOut(next, reading) || [], ids = new Set(kept.filter(canChange).flatMap(m => m.kind === 'INSTRUCTION' ? [m.id] : [m.id, m.replyTo]));
+    return kept.map(m => m.id).filter(id => ids.has(id)).slice(-100);
+  }
+  function keepOlder(next, reading) {
+    const kept = leftOut(next, reading), asked = new Map(next.old?.map(m => [m.id, m]));
+    if (!kept) return next;
+    older ||= { list: new Map(), oldest: now.room.oldest, more: now.room.more, names: {}, gaps: [] };
+    if (numberOf(next.previous) > seenTo) older.gaps.push({ after: 'm' + seenTo, before: next.oldest });
+    for (const m of kept) older.list.set(m.id, asOld(asked.get(m.id) || m));
+    Object.assign(older.names, now.room.names);
+    return withOlder(next);
+  }
+  // Another room, or a room read anew: neither the older messages nor a page of them on its way belong to it.
+  function dropOlder() {
+    older = null;
+    olderReads.drop();
+  }
+  // The next page below the last card, or in a gap.
+  async function loadOlder(gap = null) {
+    const from = gap ? gap.before : now.room?.oldest, back = whenBack();
+    if (!from || olderReads.waiting) return;
+    let first;
+    try {
+      const asked = olderReads.ask(off => request('room-older?job=' + encodeURIComponent(now.job) + '&before=' + from + '&limit=' + pageSize, null, off));
+      paintPaging();
+      const page = await asked;
+      if (!page) return;
+      if (gap || now.room.oldest === from) first = addOlder(page, gap, from);
+    } catch (err) {
+      if (err.status === 401) return signedOut(expired);
+      tell(offline);
+    }
+    paintPaging();
+    // To the first of them, else back to the button, which was off meanwhile.
+    back(first);
+  }
+  function addOlder(page, gap, from) {
+    older ||= { list: new Map(), names: {}, gaps: [] };
+    const oldest = page.messages[0]?.id || from, found = gap ? page.messages.filter(m => numberOf(m.id) > numberOf(gap.after)) : page.messages;
+    for (const m of found) older.list.set(m.id, asOld(m));
+    Object.assign(older.names, page.names);
+    if (!gap) Object.assign(older, { oldest, more: page.more });
+    else if (numberOf(page.previous) > numberOf(gap.after)) gap.before = oldest;
+    else older.gaps = older.gaps.filter(g => g !== gap);
+    withOlder(now.room);
+    const above = articleOf(from), held = gap && above && { key: from, offset: above.getBoundingClientRect().top };
+    paintMessages();
+    holdAnchor(held);
+    controls();
+    const first = found.map(m => articleOf(m.id)).findLast(Boolean);
+    if (first) first.tabIndex = -1;
+    else if (only) tell(t('더 불러온 기록에 ' + who(only) + '의 것은 없습니다.', 'None of the older messages is from or to ' + who(only) + '.'));
+    return first;
+  }
+  // Only the buttons that ask for older messages: the cards stay as they are.
+  function paintPaging() {
+    for (const row of history.querySelectorAll(':scope > .history-gap')) updateGap(row);
+    paintEnd();
+  }
+  function makeGap({ gap }) {
+    const row = create('p');
+    row.className = 'history-gap';
+    row.append(button(() => loadOlder(gap)));
+    row.firstChild.className = 'small';
+    return row;
+  }
+  function updateGap(row) {
+    row.firstChild.disabled = olderReads.waiting;
+    setText(row.firstChild, olderReads.waiting ? t('불러오는 중…', 'Loading…') : t('사이 기록 더 보기', 'Show the messages in between'));
+  }
+  function paintMessages() {
+    const items = newestFirst(shown()), n = items.length;
+    if (!watch) for (const gap of older?.gaps || [])
+      items.splice(items.findLastIndex(m => numberOf(m.id) >= numberOf(gap.before)) + 1, 0, { id: 'gap-' + gap.before, gap });
+    onlyLine.hidden = !only || !!watch;
+    if (!onlyLine.hidden) setText(onlyText, t(who(only) + '의 기록만 · 불러온 ' + now.room.messages.length + '개 중 ' + n + '개',
+      'Only ' + who(only) + ' · ' + n + ' of the ' + now.room.messages.length + ' loaded messages'));
+    sync(history, items, m => m.id, m => m.gap ? makeGap(m) : makeArticle(), (node, m) => m.gap ? updateGap(node) : updateArticle(node, m),
+      watch ? t('불러오는 중…', 'Loading…') : only ? '' : t('아직 기록이 없습니다.', 'No messages yet.'));
+    paintView();
+    paintEnd();
+    paintTasks();
+  }
+  const endText = create('span'), endNext = button(() => loadOlder()), endMore = button(() => openHistory(now.job));
+  endNext.className = 'small history-end-next';
+  endMore.className = 'quiet small history-end-more';
+  endMore.textContent = t('전체 기록에서 이전 기록 보기', 'See older messages in Full history');
+  historyEnd?.replaceChildren(endText, endNext, endMore);
+  function paintEnd() {
+    if (!historyEnd) return;
+    const n = now.room?.messages.length || 0;
+    historyEnd.hidden = !n || !!watch;
+    const cut = !!now.room?.more;
+    setText(endText, cut ? '' : t('방의 첫 기록', 'Start of the room'));
+    endNext.hidden = !cut;
+    endNext.disabled = olderReads.waiting;
+    setText(endNext, olderReads.waiting ? t('불러오는 중…', 'Loading…') : t('이전 기록 ' + pageSize + '개 더 보기', 'Show ' + pageSize + ' older messages'));
+    endMore.hidden = !cut || !historyOpen();
+  }
+
+  // Others' messages that arrive while the reader is down in older history are counted for the jump button.
+  function countNew(reading) {
+    if (seenTo !== null && reading) {
+      for (const m of shown()) if (numberOf(m.id) > seenTo && m.from !== OWNER) unseen++;
+    }
+    seenTo = Math.max(seenTo || 0, ...now.room.messages.map(m => numberOf(m.id)));
+  }
+  // A room opens at its newest message; a reader of older messages keeps the same card at the same height.
+  function settleView(opening, held) {
+    if (watch?.jump) arriveAtTask();
+    else if (opening) showNewest();
+    else holdAnchor(held);
+    if (unseen && atTop()) unseen = 0;
+    paintLatest();
+  }
+
+  return {
+    anchor, keepReaderScroll, showCard, paintUsage, makeScope, paintScope, get watch() { return watch; },
+    get only() { return only && who(only); }, showOnly, open: openHistoryAt, lock: lockHistory,
+    clear: clearHistory, openTask, jumpTo, historyOpen, openHistory, roomPath, changeable, keepOlder, paint: paintMessages, countNew,
+    settleView
+  };
+}

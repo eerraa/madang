@@ -1,0 +1,133 @@
+// Signing in and out.
+function createSignin({
+  dom, words, notice, http, access, now, trust, hold, release, schedule, refresh, loadSession, noSession, entered, wasIn, showApp,
+  signedOut, enterTrust, showLogin
+}) {
+  const { $, t, setText, passkeys, whenBack } = dom;
+  const { deviceText, expired, setupCommand, codeOf, tooMany } = words;
+  const { tell } = notice;
+  const { request } = http;
+  const { clear: forgetAccess } = access;
+  const password = $('password'), loginForm = $('login-form'), loginMsg = $('login-msg'), loginSubmit = $('login-submit');
+
+  const signin = $('signin');
+  $('passkey-login').hidden = !passkeys;
+
+  function loginError(method, err) {
+    const code = codeOf(err);
+    if (code === 'setup_required') return t('마스터 비밀번호가 아직 없습니다. 서버를 만든 PC에서 Madang.exe를 실행해 ‘처음 설정 → 마스터 비밀번호 정하기’에서 정하세요. 명령으로 설치한 서버라면 ',
+      'There is no master password yet. Run Madang.exe on the PC that created the server and set it in ‘First-time setup → Set the master password’. For a server installed with commands: ') + setupCommand;
+    if (code !== 'device_pending' && deviceText(code)) return deviceText(code);
+    if (err.status === 429 || code === 'rate_limited') return tooMany;
+    if (method === 'password') {
+      if (err.status === 401) return t('비밀번호가 맞지 않습니다.', 'The password is incorrect.');
+    } else {
+      if (code === 'NotAllowedError' || code === 'AbortError' || code === 'cancelled')
+        return t('패스키 인증이 취소됐거나 시간이 지났습니다.', 'Passkey sign-in was cancelled or timed out.');
+      if (code === 'not_enrolled') return t('등록된 패스키가 없습니다. 비밀번호로 로그인하세요.', 'No passkey has been added. Sign in with the password.');
+      if (code === 'webauthn_unavailable') return t('이 브라우저에서는 패스키를 쓸 수 없습니다. 비밀번호로 로그인하세요.',
+        'This browser cannot use passkeys. Sign in with the password.');
+      if (code === 'revoked') return t('보안 설정이 방금 바뀌었습니다. 다시 시도하세요.', 'The security settings just changed. Try again.');
+      if (err.status === 401) return t('이 패스키로 로그인할 수 없습니다. 비밀번호로 로그인하세요.', 'This passkey cannot sign in. Sign in with the password.');
+    }
+    return t('로그인하지 못했습니다. 연결 상태를 확인하고 다시 시도하세요.', 'Could not sign in. Check your connection and try again.');
+  }
+
+  // method: undefined checks the cookie, 'password' or 'passkey' signs in.
+  async function authenticate(method) {
+    if (now.busy || now.csrf || trust?.active()) return;
+    let secret = '';
+    if (method === 'password') {
+      secret = password.value;
+      if (!secret) {
+        setText(loginMsg, t('마스터 비밀번호를 입력하세요.', 'Enter the master password.'));
+        password.focus();
+        return;
+      }
+    }
+    const back = whenBack();
+    hold();
+    password.disabled = loginSubmit.disabled = signin.disabled = true;
+    setText(loginMsg, '');
+    setText(loginSubmit, method === 'password' ? t('확인 중…', 'Checking…') : t('로그인', 'Sign in'));
+    // Before the first answer the page shows that it is opening (#boot), which says the same.
+    if (method || !$('login').hidden) tell(method === 'passkey' ? t('패스키 인증을 기다리고 있습니다…', 'Waiting for the passkey…') :
+      method ? t('로그인하고 있습니다…', 'Signing in…') : t('로그인 상태를 확인하고 있습니다…', 'Checking sign-in status…'));
+    let failed = '', register = false;
+    try {
+      if (method === 'password') {
+        const payload = { password: secret };
+        secret = '';
+        try {
+          await request('auth/password', payload, undefined, '');
+        } finally {
+          payload.password = '';
+        }
+      } else if (method === 'passkey') {
+        await window.madangLogin();
+      }
+      // A network that swallows the first question must not leave the page opening for ever.
+      await loadSession(method ? undefined : { signal: AbortSignal.timeout(15000) });
+      showApp();
+      entered();
+      tell('');
+    } catch (err) {
+      noSession();
+      forgetAccess();
+      // Signed in, but this browser still has to be registered.
+      if (codeOf(err) === 'device_pending' && trust) {
+        register = true;
+      } else if (!method) {
+        showLogin();
+        tell(err.status === 401 ? wasIn ? expired : '' : deviceText(codeOf(err)) || t('로그인 상태를 확인하지 못했습니다. 연결 상태를 확인하고 다시 시도하세요.',
+          'Could not check sign-in status. Check your connection and try again.'));
+      } else {
+        failed = loginError(method, err);
+        tell('');
+      }
+    } finally {
+      release();
+      password.disabled = loginSubmit.disabled = signin.disabled = false;
+      setText(loginSubmit, t('로그인', 'Sign in'));
+      if (register) {
+        password.value = '';
+        setText(loginMsg, '');
+        enterTrust(method ? '' : 'device_pending');
+      }
+      if (failed) {
+        setText(loginMsg, failed);
+        if (method === 'password') {
+          password.focus();
+          password.select();
+        } else back();
+      }
+      if (now.csrf) refresh();
+    }
+  }
+
+  loginForm.addEventListener('submit', event => {
+    event.preventDefault();
+    authenticate('password');
+  });
+  signin.addEventListener('click', () => authenticate('passkey'));
+  password.addEventListener('input', () => setText(loginMsg, ''));
+
+  $('logout').addEventListener('click', async () => {
+    if (now.busy || !now.csrf) return;
+    if (now.pending && !window.confirm(t('처리 여부를 확인하지 못한 요청이 있습니다. 로그아웃하면 같은 번호로 재시도할 수 없습니다. 계속할까요?',
+      'A request has not been confirmed. After signing out it cannot be retried with the same ID. Continue?'))) return;
+    hold();
+    try {
+      await request('auth/logout', {});
+      signedOut(t('로그아웃했습니다.', 'Signed out.'));
+    } catch (err) {
+      if (err.status === 401) signedOut(expired);
+      else tell(t('로그아웃을 확인하지 못했습니다. 연결 상태를 확인하고 다시 시도하세요.', 'Could not confirm sign-out. Check your connection and try again.'));
+    } finally {
+      release();
+      if (now.csrf) schedule();
+    }
+  });
+
+  return { authenticate };
+}

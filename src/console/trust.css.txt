@@ -1,0 +1,392 @@
+/* 마당 콘솔 — registration of this browser, what a registered device lets in, and access limits. Uses the tokens from app.css. */
+
+#trust {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: max(40px, env(safe-area-inset-top)) var(--gutter) max(32px, env(safe-area-inset-bottom));
+}
+
+/* Mark on the left, this device's (missing) access on the right; the badge wraps below on narrow screens. */
+.trust-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.trust-top .access-badge { margin: 0 0 0 auto; }
+
+#trust h1 {
+  font-size: 26px;
+  line-height: 1.25;
+  font-weight: 750;
+  letter-spacing: -0.03em;
+  margin-top: -4px;
+}
+#trust h1:focus { outline: none; }
+#trust .lede:empty { display: none; }
+#trust[aria-busy="true"] .trust-result p::after {
+  content: "";
+  display: inline-block;
+  width: .9em;
+  height: .9em;
+  margin-left: 8px;
+  vertical-align: -2px;
+  border: 2px solid var(--line-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: trust-spin .9s linear infinite;
+}
+
+#trust-name {
+  width: 100%;
+  min-height: 48px;
+  padding: 0 14px;
+}
+#trust-apply, #trust-retry { min-height: 52px; font-size: 16px; }
+
+.trust-code-box {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 18px 16px 16px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  text-align: center;
+}
+.trust-code-box .field { margin: 0; }
+
+.trust-code {
+  display: block;
+  font-family: var(--mono);
+  font-size: clamp(32px, 11vw, 44px);
+  font-weight: 750;
+  line-height: 1.15;
+  letter-spacing: .14em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  user-select: all;
+  -webkit-user-select: all;
+}
+.trust-code:focus-visible { outline-offset: 4px; border-radius: 6px; }
+
+.trust-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.trust-timer {
+  font-family: var(--mono);
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+.trust-timer:empty, .trust-meta .hint:empty { display: none; }
+.trust-wait.is-urgent .trust-timer { color: var(--danger); }
+.trust-wait.is-urgent .trust-code-box { border-color: var(--ask-line); background: var(--ask-soft); }
+
+.trust-waiting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.trust-pulse {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: trust-pulse 1.4s ease-in-out infinite;
+}
+
+.trust-result > p {
+  font-size: 15px;
+  color: var(--ink-2);
+}
+#trust[data-state="denied"] .trust-result > p,
+#trust[data-state="expired"] .trust-result > p,
+#trust[data-state="error"] .trust-result > p {
+  padding: 10px 12px;
+  border: 1px solid var(--ask-line);
+  border-left: 4px solid var(--ask);
+  border-radius: var(--radius-sm);
+  background: var(--ask-soft);
+  color: var(--ink);
+  font-size: 14px;
+}
+
+#trust-leave { margin-top: 4px; }
+
+#trust:not([hidden]) ~ #status { top: auto; bottom: max(24px, env(safe-area-inset-bottom)); }
+
+/* This device's access, always shown in the top bar while signed in.
+   An outlined capsule with a faint tint and default cursor, so it reads as a status, not a button.
+   Green (data-state="granted"): a level the server reports. Red ("unset" or "unknown"): no grant
+   of its own, or one the page could not read. The words carry the meaning too, not the color alone. */
+.access-badge {
+  --badge-tone: var(--line-strong);
+  flex: 0 1 auto;
+  align-self: center;
+  min-width: 0;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  column-gap: 5px;
+  padding: 2px 10px;
+  border: 1.5px solid var(--badge-tone);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--badge-tone) 8%, transparent);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-2);
+  cursor: default;
+  user-select: none;
+}
+.access-badge[hidden] { display: none; }
+.access-badge .access-who { font-weight: 500; color: var(--ink-2); white-space: nowrap; }
+.access-badge .access-level { font-weight: 650; color: var(--badge-tone); overflow-wrap: anywhere; }
+.access-badge[data-state="granted"] { --badge-tone: var(--ok); }
+.access-badge[data-state="unset"],
+.access-badge[data-state="unknown"],
+.access-badge[data-state="denied"] { --badge-tone: var(--danger); }
+/* Granted: no outer capsule; "This device" then one small outlined chip per ability.
+   Allowed: solid green. Unavailable: dashed red with no tint. Plain text weight and a default
+   cursor with no hover change, so the chips read as labels, not buttons. They wrap under the
+   label on the narrowest phones instead of overflowing. */
+.access-badge[data-state="granted"] {
+  align-items: center;
+  row-gap: 3px;
+  column-gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.access-badge[data-state="granted"] .access-level {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  min-width: 0;
+  font-weight: 500;
+}
+.access-cap {
+  --cap-tone: var(--ok);
+  display: inline-block;
+  padding: 0 6px;
+  border: 1px solid var(--cap-tone);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--cap-tone) 7%, transparent);
+  color: var(--cap-tone);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.55;
+  white-space: nowrap;
+}
+.access-cap[data-allowed="false"] {
+  --cap-tone: var(--danger);
+  border-style: dashed;
+  background: none;
+  font-weight: 500;
+}
+/* Two lines on the narrowest phones: a softer radius than a full capsule. */
+@media (max-width: 380px) {
+  .access-badge { border-radius: 12px; padding: 2px 8px; }
+  .access-badge[data-state="granted"] { padding: 0; column-gap: 5px; }
+  .access-cap { padding: 0 5px; }
+}
+
+/* A registered browser: the password belongs to the PC that created the server, so only the passkey part shows. */
+html[data-trust="on"] #sec-tabs,
+html[data-trust="on"] #pw-panel { display: none !important; }
+
+/* Pairing a PC and adding a passkey need the 'approve' access. */
+html[data-trust="on"]:not([data-access="approve"]) #pair-open,
+html[data-trust="on"]:not([data-access="approve"]) #empty-pair,
+html[data-trust="on"]:not([data-access="approve"]) #empty-pair-other,
+html[data-trust="on"]:not([data-access="approve"]) #passkey-offer { display: none !important; }
+
+/* The two places that let a new browser in. */
+.trust-places {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+.trust-places li { padding: 9px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); overflow-wrap: anywhere; }
+.trust-places b { color: var(--ink); }
+
+/* ---------- a request that waits ---------- */
+
+.devices-waiting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: calc(100% - 2 * var(--gutter));
+  min-height: var(--tap);
+  height: auto;
+  margin: 10px var(--gutter) 0;
+  padding: 8px 14px;
+  border: 1px solid var(--ask-line);
+  border-left: 4px solid var(--ask);
+  border-radius: var(--radius-sm);
+  background: var(--ask-soft);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+}
+.devices-waiting[hidden] { display: none; }
+.devices-waiting b { flex: none; color: var(--ask); }
+#nav-open[data-waiting] { position: relative; }
+#nav-open[data-waiting]::after {
+  content: attr(data-waiting);
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--ask);
+  color: var(--surface);
+  font-size: 12px;
+  font-weight: 750;
+  line-height: 20px;
+  text-align: center;
+}
+
+/* ---------- ‘New connection’, ‘Devices’ and the confirmation ---------- */
+
+.dev-dialog > .sheet { display: flex; flex-direction: column; max-height: 92vh; max-height: 92dvh; }
+.dev-dialog .sheet-scroll { flex: 1; }
+.dev-dialog h2:focus, .dev-dialog h3:focus { outline: none; }
+.dev-dialog h3 { margin: 0; font-size: 16px; line-height: 1.4; color: var(--ink); }
+.dev-dialog p, .dev-dialog dl, .dev-dialog dd { margin: 0; }
+.dev-dialog button { height: auto; min-height: var(--tap); padding: 8px 16px; line-height: 1.35; white-space: normal; }
+.dev-dialog button.small { min-height: 36px; padding: 5px 12px; }
+.dev-dialog button[aria-disabled="true"] { opacity: .5; cursor: default; }
+.dev-body { overflow-wrap: anywhere; font-size: 14.5px; line-height: 1.55; color: var(--ink-2); }
+.dev-small { font-size: 13px; line-height: 1.5; font-weight: 400; color: var(--ink-3); }
+.dev-what { color: var(--ink); font-size: 15.5px; font-weight: 600; }
+.dev-secret { display: grid; gap: 6px; }
+.dev-secret[hidden] { display: none; }
+.dev-secret input { width: 100%; min-height: 48px; }
+.dev-foot { flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.dev-note { flex: 1 1 200px; min-width: 0; font-size: 14px; line-height: 1.5; color: var(--ink-2); }
+.dev-note:empty { display: none; }
+.dev-note[data-tone] { font-weight: 600; }
+.dev-note[data-tone="bad"] { color: var(--danger); }
+.dev-note[data-tone="ok"] { color: var(--ok); }
+.dev-buttons { display: flex; flex: 1 0 auto; flex-wrap: wrap; justify-content: flex-end; gap: 8px; max-width: 100%; }
+.dev-foot .primary { flex: 0 1 auto; min-width: 120px; min-height: var(--tap); }
+.dev-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.dev-number {
+  padding: 10px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--sunken);
+  color: var(--ink);
+  text-align: center;
+  font-size: 36px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: .04em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.dev-left { flex: none; color: var(--ink-2); font-size: 13.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.dev-part { display: grid; gap: 10px; min-width: 0; }
+.dev-part + .dev-part { padding-top: 16px; border-top: 1px solid var(--line); }
+.dev-card { display: grid; gap: 12px; min-width: 0; padding: 14px; border: 1px solid var(--accent-line); border-radius: var(--radius-sm); background: var(--surface); }
+.dev-card .dev-number { font-size: 32px; }
+.dev-card-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
+.dev-card-head strong { min-width: 0; font-size: 15.5px; color: var(--ink); }
+.dev-card .dev-actions { justify-content: flex-end; }
+.dev-card .dev-actions button { flex: 0 1 auto; min-width: 100px; }
+.dev-levels { display: grid; gap: 2px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.dev-levels legend { padding: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--ink-2); }
+.dev-levels label { display: flex; align-items: flex-start; gap: 10px; min-height: var(--tap); padding: 7px 10px; border: 1px solid transparent; border-radius: var(--radius-sm); cursor: pointer; }
+.dev-levels label:has(input:checked) { border-color: var(--accent-line); background: var(--accent-soft); }
+.dev-levels input { flex: none; width: 18px; height: 18px; min-height: 0; margin: 2px 0 0; accent-color: var(--accent); }
+.dev-levels span { display: grid; min-width: 0; }
+.dev-levels b { font-size: 14.5px; font-weight: 650; color: var(--ink); }
+.dev-levels small { font-size: 13px; line-height: 1.45; color: var(--ink-2); }
+.dev-list { display: grid; margin: 0; padding: 0; list-style: none; }
+.dev-list > li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; }
+.dev-list > li + li { border-top: 1px solid var(--line); }
+.dev-list > li > div { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
+.dev-list strong { min-width: 0; font-size: 15px; color: var(--ink); }
+.dev-list .dev-small { flex: 1 0 100%; }
+.dev-self { padding: 0 8px; border-radius: 999px; background: var(--ok-soft); color: var(--ok); font-size: 12px; font-weight: 650; line-height: 20px; }
+.dev-list .dev-remove { flex: none; color: var(--danger); }
+
+/* The three steps, drawn like the window of the same name in This PC settings. */
+.con-steps, .con-todos { display: grid; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.con-steps { gap: 10px; }
+.con-step { display: grid; gap: 12px; min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
+.con-step[data-state="now"] { border-color: var(--accent-line); }
+.con-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.con-head h3 { flex: 1 1 140px; min-width: 0; }
+.con-step[data-state="later"] h3 { color: var(--ink-2); }
+.con-mark { display: grid; place-items: center; flex: none; width: 26px; height: 26px; border-radius: 50%; background: var(--sunken); color: var(--ink-3); font-size: 13px; font-weight: 700; }
+.con-step[data-state="now"] .con-mark { background: var(--accent); color: var(--accent-ink); }
+.con-step[data-state="done"] .con-mark { background: var(--ok-soft); color: var(--ok); }
+.con-copy, .con-connector { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.con-copy code { min-width: 0; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--sunken); color: var(--ink); font-family: var(--mono); font-size: .9em; user-select: all; }
+.con-who { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; font-size: 14px; }
+.con-who dt { color: var(--ink-3); }
+.con-who dd { min-width: 0; font-weight: 500; color: var(--ink); overflow-wrap: anywhere; }
+.con-name { display: grid; gap: 6px; }
+.con-name label { color: var(--ink-2); font-size: 13px; font-weight: 600; }
+.con-name select { width: 100%; }
+.con-todos { gap: 8px; color: var(--ink); }
+.con-text { display: grid; justify-items: start; gap: 8px; min-width: 0; margin-top: 6px; }
+.con-text pre { box-sizing: border-box; width: 100%; max-height: 180px; margin: 0; padding: 8px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--sunken); color: var(--ink); font-family: var(--mono); font-size: .85em; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+.con-todos > li { position: relative; min-width: 0; padding-left: 28px; }
+.con-todos > li::before { content: ""; position: absolute; left: 2px; top: 4px; width: 14px; height: 14px; border: 2px solid var(--line-strong); border-radius: 50%; }
+.con-todos > li[data-own]::before { left: 7px; top: 9px; width: 6px; height: 6px; border: 0; background: var(--ink-3); }
+.con-todos > li[data-done]::before { content: "\2713"; left: 3px; top: 0; width: auto; height: auto; border: 0; color: var(--ok); font-weight: 800; }
+
+@media (max-width: 420px) {
+  .con-who { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .con-who dd { margin-bottom: 8px; }
+  .dev-foot button, .dev-foot .primary { flex: 1 1 auto; }
+  .dev-buttons { flex-basis: 100%; }
+}
+@media (min-width: 600px) {
+  dialog.dev-dialog { max-width: 620px; }
+  dialog#trust-confirm { max-width: 460px; }
+}
+
+@keyframes trust-spin { to { transform: rotate(360deg); } }
+@keyframes trust-pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .trust-pulse, #trust[aria-busy="true"] .trust-result p::after { animation: none; }
+}
+
+@media (forced-colors: active) {
+  .trust-code-box { border: 1px solid CanvasText; }
+  .access-badge { border: 1px solid CanvasText; background: Canvas; }
+  .access-badge .access-who, .access-badge .access-level { color: CanvasText; }
+  .access-badge[data-state="unset"], .access-badge[data-state="unknown"], .access-badge[data-state="denied"] { border-width: 2px; border-style: dashed; }
+  .access-badge[data-state="granted"] { border: 0; }
+  .access-cap { border: 1px solid CanvasText; color: CanvasText; background: Canvas; }
+  .access-cap[data-allowed="false"] { border-style: dashed; color: GrayText; }
+  .trust-pulse { background: CanvasText; }
+  .devices-waiting, .dev-number, .dev-card, .con-step, .dev-self, .con-mark { border: 1px solid CanvasText; }
+  .dev-levels label:has(input:checked) { border-color: Highlight; }
+  #nav-open[data-waiting]::after { border: 1px solid CanvasText; }
+}

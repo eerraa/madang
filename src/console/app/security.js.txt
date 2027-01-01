@@ -1,0 +1,407 @@
+// The window for the master password and passkeys.
+function createSecurity({
+  dom, words, notice, http, access, now, trust, controls, stopReading, refresh, loadSession, noSession, registerAgain, showApp,
+  signedOut
+}) {
+  const { $, t, setText, passkeys, whenBack } = dom;
+  const { deviceText, SECURITY_WHERE, expired, setupCommand, codeOf, tooMany } = words;
+  const { tell } = notice;
+  const { Rejection, request } = http;
+  const { registered, approver } = access;
+  const app = $('app'), password = $('password');
+
+  const sec = $('security'), secForm = $('sec-form'), secFields = $('sec-fields');
+  const secMsg = $('sec-msg'), secSubmit = $('sec-submit'), secCancel = $('sec-cancel'), secClose = $('sec-close');
+  const current = $('current'), newPw = $('new-password'), confirmPw = $('confirm'), saved = $('saved');
+  const copyButton = $('copy');
+  const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+  const canGenerate = typeof window.crypto?.getRandomValues === 'function';
+  let secMode = '', view = 'password', pwMode = 'generated', generated = '', secBusy = false;
+
+  // The one-time token of a setup link, until it is used or this window closes.
+  let setupToken = '';
+  function takeSetupToken(token) { setupToken = token; }
+  function openSetup() {
+    if (!setupToken) return false;
+    openSecurity('setup');
+    return true;
+  }
+
+  // 64 symbols divide 256, so masking each byte keeps every character equally likely.
+  function generate() {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    let out = '';
+    for (const b of bytes) out += ALPHABET[b & 63];
+    bytes.fill(0);
+    return out;
+  }
+
+  function note(text, tone = 'error') {
+    secMsg.dataset.tone = tone;
+    setText(secMsg, text);
+  }
+
+  function setReveal(button, show) {
+    const input = $(button.dataset.for);
+    input.type = show ? 'text' : 'password';
+    button.setAttribute('aria-pressed', String(show));
+    const label = show ? t('비밀번호 숨기기', 'Hide password') : t('비밀번호 보기', 'Show password');
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  }
+  const hideAll = () => document.querySelectorAll('.reveal').forEach(b => setReveal(b, false));
+  document.addEventListener('click', event => {
+    const button = event.target.closest?.('.reveal');
+    if (button && !button.disabled) setReveal(button, button.getAttribute('aria-pressed') !== 'true');
+  });
+
+  function checks() {
+    const value = newPw.value, length = [...value].length;
+    return {
+      len: length >= 12 && length <= 128,
+      space: /\S/u.test(value), // spaces are fine, only an all-whitespace password is not
+      saved: saved.checked,
+      match: confirmPw.value !== '' && confirmPw.value === value
+    };
+  }
+
+  function updateRules() {
+    const ok = checks();
+    for (const item of document.querySelectorAll('#pw-rules li')) {
+      const rule = item.dataset.rule;
+      item.hidden = pwMode === 'generated' ? (rule === 'len' || rule === 'space') : rule === 'saved';
+      const pass = !!ok[rule];
+      item.dataset.ok = String(pass);
+      setText(item.firstElementChild, pass ? t('충족: ', 'Met: ') : t('미충족: ', 'Not met: '));
+    }
+  }
+
+  function render() {
+    const setup = secMode === 'setup';
+    const keys = view === 'passkey';
+    const gen = pwMode === 'generated';
+    // A registered browser adds its passkey here; the password itself belongs to the PC that created the server.
+    const trusted = registered() && !setup;
+    setText($('sec-title'), setup ? t('마스터 비밀번호 설정', 'Set master password') : trusted ? t('패스키 추가', 'Add passkey') : t('비밀번호와 패스키', 'Password and passkeys'));
+    $('sec-tabs').hidden = setup || !passkeys || trusted;
+    setText($('view-passkey-text'), t('패스키 추가 (선택)', 'Add passkey (optional)'));
+    $('current-wrap').hidden = setup;
+    $('pw-panel').hidden = keys;
+    $('pk-panel').hidden = !keys;
+    setText($('sec-lede'), keys ? t('패스키는 선택 사항입니다. 등록한 기기에서는 비밀번호 없이 지문·얼굴 인식이나 화면 잠금으로 로그인합니다.',
+      'Passkeys are optional. A device with a passkey signs in with a fingerprint, face or screen lock instead of the password.') :
+      setup ? (gen ? t('웹 콘솔과 ChatGPT 커넥터에서 함께 쓰는 마스터 비밀번호입니다. 이 브라우저가 만든 32자 비밀번호가 준비돼 있습니다. 복사해서 비밀번호 관리자에 저장하고, 한 번 다시 입력하면 끝납니다.',
+        'The master password for the web console and the ChatGPT connector. This browser has made a 32-character password for you: copy it, save it in your password manager and enter it once more.') :
+        t('웹 콘솔과 ChatGPT 커넥터에서 함께 쓰는 마스터 비밀번호를 정합니다.', 'Choose the master password for the web console and the ChatGPT connector.')) :
+      t('웹 콘솔과 ChatGPT 커넥터에서 함께 쓰는 비밀번호를 바꿉니다.', 'Change the password shared by the web console and the ChatGPT connector.'));
+    setText($('sec-warn'), trusted ? t('마스터 비밀번호 변경과 복구, 패스키 삭제는 서버를 만든 PC의 ‘' + SECURITY_WHERE + '’에서 합니다.',
+      'The master password is changed or recovered, and passkeys are removed, in ‘' + SECURITY_WHERE + '’ on the PC that created the server.') : keys ? '' : setup ?
+      t('이 설정 링크는 한 번만 쓸 수 있으니 끝날 때까지 이 창을 닫지 마세요. 전에 비밀번호가 있었다면 기존 웹 로그인과 패스키가 모두 해제되고, 연결된 Dot과 PC는 유지됩니다.',
+        'This setup link works once, so keep this window open until you finish. If a password existed before, every existing web sign-in and passkey is removed; connected Dots and PCs stay.') :
+      t('바꾸면 이 기기를 뺀 다른 로그인이 모두 끝납니다. 등록된 패스키는 그대로 남습니다.',
+        'Changing it ends every other sign-in except this device. Added passkeys stay.'));
+    for (const radio of document.querySelectorAll('input[name="pw-mode"]')) {
+      radio.checked = radio.value === pwMode;
+      if (radio.value === 'generated') radio.disabled = !canGenerate;
+    }
+    for (const radio of document.querySelectorAll('input[name="sec-view"]')) radio.checked = radio.value === view;
+    newPw.readOnly = gen;
+    if (gen) newPw.value = generated;
+    setText($('new-label'), gen ? t('생성된 비밀번호', 'Generated password') : t('새 비밀번호', 'New password'));
+    setText($('new-hint'), gen ? t('이 브라우저에서 만든 32자 무작위 비밀번호입니다. 외우지 말고 비밀번호 관리자에 저장하세요.',
+      'A random 32-character password made in this browser. Do not memorize it; save it in a password manager.') :
+      t('12~128자. 띄어쓰기를 넣어 문장처럼 만들어도 됩니다. 다른 곳에서 쓰지 않는 비밀번호여야 합니다.',
+        '12–128 characters. Spaces are fine, so it can read like a sentence. Do not use it anywhere else.'));
+    $('gen-tools').hidden = !gen;
+    $('save-steps').hidden = !gen;
+    $('saved-wrap').hidden = !gen;
+    setText($('confirm-label'), gen ? t('저장한 비밀번호 다시 입력', 'Re-enter the saved password') : t('새 비밀번호 다시 입력', 'Re-enter the new password'));
+    // In generated mode the manager should offer the entry just saved, not a new suggestion.
+    confirmPw.autocomplete = gen ? 'current-password' : 'new-password';
+    setText(secSubmit, secBusy ? t('처리 중…', 'Working…') : submitLabel());
+    updateRules();
+  }
+
+  function submitLabel() {
+    return view === 'passkey' ? t('패스키 추가', 'Add passkey') :
+      secMode === 'setup' ? t('비밀번호 저장하고 로그인', 'Save password and sign in') : t('비밀번호 바꾸기', 'Change password');
+  }
+
+  function wipe() {
+    current.value = newPw.value = confirmPw.value = '';
+    generated = '';
+    saved.checked = false;
+    hideAll();
+    for (const input of secForm.querySelectorAll('[aria-invalid]')) input.removeAttribute('aria-invalid');
+    note('');
+  }
+
+  function openSecurity(mode, startView = 'password') {
+    if (secBusy) return;
+    if (mode === 'change' && registered()) {
+      if (!approver()) return tell(deviceText('device_access') || t('이 기기에서는 비밀번호와 패스키를 바꿀 수 없습니다.',
+        'Security settings cannot be opened on this device.'));
+      if (!passkeys) return tell(t('이 브라우저에서는 패스키를 쓸 수 없습니다.', 'This browser cannot use passkeys.'));
+      startView = 'passkey';
+    }
+    wipe();
+    secMode = mode;
+    view = startView === 'passkey' && passkeys && mode === 'change' ? 'passkey' : 'password';
+    pwMode = canGenerate ? 'generated' : 'manual';
+    if (canGenerate) generated = generate();
+    setText($('save-origin'), location.host);
+    render();
+    secSubmit.disabled = false;
+    if (!sec.open) sec.showModal();
+    (mode === 'change' ? current : canGenerate ? copyButton : newPw).focus();
+  }
+
+  function closeSecurity() {
+    const was = secMode;
+    secMode = '';
+    if (was === 'setup') setupToken = '';
+    wipe();
+    if (sec.open) sec.close();
+    if (was) (app.hidden ? password : $('settings')).focus();
+  }
+
+  function clearSecurity() {
+    if (secMode === 'change') closeSecurity();
+  }
+
+  function cancelSecurity() {
+    if (secBusy) return;
+    const setup = secMode === 'setup';
+    // The setup link is spent once this window closes; ask before throwing it away.
+    if (setup && setupToken && !window.confirm(t('비밀번호를 아직 설정하지 않았습니다. 이 창을 닫으면 설정 링크를 다시 받아야 합니다. 닫을까요?',
+      'The password is not set yet. If you close this window, you need a new setup link. Close it?'))) return;
+    closeSecurity();
+    if (setup) tell(t('설정을 취소했습니다. 다시 하려면 ', 'Setup cancelled. ') + setupCommand);
+  }
+
+  function invalid(field, message) {
+    field.setAttribute('aria-invalid', 'true');
+    note(message);
+    field.focus();
+    return false;
+  }
+
+  const saveFirst = t('비밀번호 관리자에 저장한 뒤 저장 확인에 체크하세요.', 'Save it in a password manager, then tick the saved check box.');
+
+  function validate() {
+    if (secMode === 'change' && !current.value) return invalid(current, t('현재 비밀번호를 입력하세요.', 'Enter your current password.'));
+    if (view === 'passkey') return true;
+    const ok = checks();
+    if (pwMode === 'generated') {
+      if (!saved.checked) return invalid(saved, saveFirst);
+      if (!confirmPw.value) return invalid(confirmPw, t('저장한 항목에서 비밀번호를 가져와 다시 입력하세요.',
+        'Take the password from the saved entry and enter it again.'));
+      if (confirmPw.value !== generated)
+        return invalid(confirmPw, t('다시 입력한 값이 생성된 비밀번호와 다릅니다. 저장한 항목이 최신 값인지 확인하세요.',
+          'The value you entered differs from the generated password. Check that the saved entry has the latest value.'));
+      return true;
+    }
+    if (!ok.len) return invalid(newPw, t('새 비밀번호는 12자 이상 128자 이하로 입력하세요.', 'The new password must be 12 to 128 characters.'));
+    if (!ok.space) return invalid(newPw, t('공백만으로 된 비밀번호는 쓸 수 없습니다.', 'A password of only spaces cannot be used.'));
+    if (!ok.match) return invalid(confirmPw, confirmPw.value ? t('두 비밀번호가 다릅니다.', 'The two passwords differ.')
+      : t('새 비밀번호를 한 번 더 입력하세요.', 'Enter the new password once more.'));
+    return true;
+  }
+
+  function securityError(err) {
+    const code = codeOf(err);
+    const setupAgain = t('설정 링크가 만료됐거나 이미 사용됐습니다. ', 'The setup link has expired or was already used. ') + setupCommand;
+    switch (code) {
+      case 'setup_expired': setupToken = ''; secSubmit.disabled = true; return [null, setupAgain];
+      case 'credentials': return [current, t('현재 비밀번호가 맞지 않습니다.', 'The current password is incorrect.')];
+      case 'rate_limited': return [null, tooMany];
+      case 'password_policy': return [newPw, t('이 비밀번호는 쓸 수 없습니다. 공백만으로 되지 않은 12~128자로 정하세요.',
+        'This password cannot be used. Choose 12–128 characters that are not all spaces.')];
+      case 'confirmation': return [confirmPw, t('다시 입력한 비밀번호가 일치하지 않습니다.', 'The re-entered password does not match.')];
+      case 'save_required': return [saved, saveFirst];
+      case 'reused_password': return [newPw, t('지금 쓰는 비밀번호와 다른 비밀번호를 정하세요.', 'Choose a password different from the current one.')];
+      case 'csrf': return [null, t('로그인 정보가 바뀌었습니다. 창을 닫고 새로고침한 뒤 다시 시도하세요.',
+        'Your sign-in changed. Close this window, refresh and try again.')];
+      case 'NotAllowedError': case 'AbortError': case 'cancelled':
+        return [null, t('패스키 등록이 취소됐거나 시간이 지났습니다.', 'Adding the passkey was cancelled or timed out.')];
+      case 'InvalidStateError': case 'duplicate': return [null, t('이 기기의 패스키는 이미 등록돼 있습니다.', 'This device’s passkey has already been added.')];
+      case 'passkey_limit': return [null, t('패스키를 더 추가할 수 없습니다.', 'No more passkeys can be added.')];
+      case 'revoked': return [null, t('등록하는 동안 보안 설정이 바뀌었습니다. 다시 시도하세요.', 'The security settings changed while adding the passkey. Try again.')];
+      case 'verification': return [null, t('패스키를 확인하지 못했습니다. 다시 시도하세요.', 'Could not verify the passkey. Try again.')];
+      case 'webauthn_unavailable': return [null, t('이 브라우저에서는 패스키를 쓸 수 없습니다.', 'This browser cannot use passkeys.')];
+    }
+    if (err.status === 429) return [null, tooMany];
+    if (err instanceof Rejection && err.status < 500) return [null, t('요청을 처리하지 못했습니다. (', 'The request could not be processed. (') + err.status + ')'];
+    return [null, view === 'passkey' ? t('패스키를 등록하지 못했습니다. 연결 상태를 확인하고 다시 시도하세요.',
+      'Could not add the passkey. Check your connection and try again.') :
+      t('응답을 받지 못했습니다. 바뀌었을 수 있으니 새 비밀번호로 로그인되는지 먼저 확인하세요.',
+        'No response arrived. The password may have changed, so first check whether the new password signs in.')];
+  }
+
+  function lockSecurity(locked) {
+    secBusy = locked;
+    secFields.disabled = locked;
+    secSubmit.disabled = secCancel.disabled = secClose.disabled = locked;
+    secForm.setAttribute('aria-busy', String(locked));
+    setText(secSubmit, locked ? t('처리 중…', 'Working…') : submitLabel());
+  }
+
+  async function submitSecurity() {
+    if (secBusy || !secMode) return;
+    if (now.busy) return note(t('진행 중인 요청이 끝난 뒤 다시 시도하세요.', 'Try again after the current request finishes.'));
+    if (secMode === 'setup' && !setupToken) return note(t('설정 링크가 없습니다. ', 'There is no setup link. ') + setupCommand);
+    if (secMode === 'change' && !now.csrf) return note(expired);
+    if (secMode === 'change' && registered() && (view !== 'passkey' || !approver())) {
+      return note(deviceText('pc_only'));
+    }
+    if (!validate()) return;
+    const mode = secMode, keys = view === 'passkey';
+    const back = whenBack();
+    lockSecurity(true);
+    note(keys ? t('기기에서 패스키를 확인하세요…', 'Confirm the passkey on your device…') : t('저장하고 있습니다…', 'Saving…'), 'ok');
+    stopReading();
+    let payload = null;
+    try {
+      if (keys) {
+        await window.madangRegister(current.value, now.csrf);
+      } else {
+        payload = { mode: pwMode, password: newPw.value, confirmation: confirmPw.value, saved: saved.checked };
+        if (mode === 'setup') {
+          payload = { token: setupToken, ...payload };
+          await request('auth/master/setup', payload, undefined, '');
+          setupToken = '';
+        } else {
+          payload = { currentPassword: current.value, ...payload };
+          await request('auth/master/change', payload, undefined, now.csrf);
+        }
+      }
+    } catch (err) {
+      lockSecurity(false);
+      // The browser lost its approval during the request: the console is already closed.
+      if (mode === 'change' && !now.csrf) return;
+      if (mode === 'change' && err.status === 401 && codeOf(err) !== 'credentials') {
+        signedOut(expired);
+      } else {
+        const [field, message] = securityError(err);
+        if (field) invalid(field, message);
+        else {
+          note(message);
+          back();
+        }
+      }
+      if (now.csrf) refresh();
+      return;
+    } finally {
+      if (payload) payload.password = payload.confirmation = payload.currentPassword = payload.token = '';
+    }
+    // The server rotated or started the session; pick up its new CSRF token.
+    let message = keys ? t('패스키를 추가했습니다. 이 기기에서는 패스키로도 로그인할 수 있습니다.',
+      'Passkey added. This device can also sign in with the passkey.') :
+      mode === 'setup' ? t('마스터 비밀번호를 설정했습니다. 다른 기기에 로그인하거나 새 커넥터를 승인할 때 사용하세요.',
+        'Master password set. Use it to sign in on other devices or to approve new connectors.') :
+      t('비밀번호를 바꿨습니다. 비밀번호 관리자에 새 값이 저장돼 있는지 확인하세요.',
+        'Password changed. Check that your password manager has the new value.');
+    try {
+      await loadSession();
+    } catch (err) {
+      noSession();
+      message = keys ? t('패스키를 추가했습니다. 다시 로그인하세요.', 'Passkey added. Sign in again.')
+        : t('저장했습니다. 새 비밀번호로 다시 로그인하세요.', 'Saved. Sign in again with the new password.');
+      if (codeOf(err) === 'device_pending' && trust) {
+        lockSecurity(false);
+        closeSecurity();
+        registerAgain();
+        return;
+      }
+    }
+    lockSecurity(false);
+    closeSecurity();
+    if (now.csrf) {
+      showApp();
+      controls();
+      tell(message);
+      refresh();
+    } else {
+      signedOut(message);
+    }
+  }
+
+  secForm.addEventListener('submit', event => {
+    event.preventDefault();
+    submitSecurity();
+  });
+  sec.addEventListener('cancel', event => {
+    event.preventDefault();
+    cancelSecurity();
+  });
+  sec.addEventListener('close', () => {
+    if (secMode) closeSecurity();
+  });
+  secCancel.addEventListener('click', cancelSecurity);
+  secClose.addEventListener('click', cancelSecurity);
+  $('settings').addEventListener('click', () => {
+    if (!now.busy && now.csrf) openSecurity('change');
+  });
+  $('offer-add').addEventListener('click', () => {
+    $('passkey-offer').hidden = true;
+    if (!now.busy && now.csrf && approver()) openSecurity('change', 'passkey');
+  });
+  $('offer-later').addEventListener('click', () => {
+    $('passkey-offer').hidden = true;
+    tell(t('나중에 콘솔 설정 → 내 로그인에서 패스키를 추가할 수 있습니다.', 'You can add a passkey later in Console settings → My sign-in.'));
+  });
+
+  for (const radio of document.querySelectorAll('input[name="pw-mode"]')) {
+    radio.addEventListener('change', () => {
+      if (!radio.checked || pwMode === radio.value) return;
+      pwMode = radio.value;
+      if (pwMode === 'generated' && !generated) generated = generate();
+      if (pwMode === 'manual') newPw.value = '';
+      confirmPw.value = '';
+      saved.checked = false;
+      hideAll();
+      note('');
+      render();
+    });
+  }
+  for (const radio of document.querySelectorAll('input[name="sec-view"]')) {
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      view = radio.value;
+      note('');
+      render();
+      if (!current.value) current.focus();
+    });
+  }
+  for (const input of [current, newPw, confirmPw, saved]) {
+    input.addEventListener(input === saved ? 'change' : 'input', () => {
+      // What was wrong with this field is being fixed.
+      if (input.hasAttribute('aria-invalid')) note('');
+      input.removeAttribute('aria-invalid');
+      updateRules();
+    });
+  }
+
+  copyButton.addEventListener('click', async () => {
+    if (!generated) return;
+    try {
+      await navigator.clipboard.writeText(generated);
+      note(t('복사했습니다. 비밀번호 관리자에 저장하세요.', 'Copied. Save it in a password manager.'), 'ok');
+    } catch {
+      setReveal($('new-reveal'), true);
+      newPw.focus();
+      newPw.select();
+      note(t('자동 복사가 막혀 있습니다. 선택된 비밀번호를 직접 복사하세요.', 'Automatic copying is blocked. Copy the selected password yourself.'));
+    }
+  });
+  $('regenerate').addEventListener('click', () => {
+    generated = generate();
+    newPw.value = generated;
+    confirmPw.value = '';
+    saved.checked = false;
+    note(t('새 비밀번호를 만들었습니다. 이전 값은 쓰지 말고 이 값을 저장하세요.', 'Made a new password. Do not use the previous one; save this one.'), 'ok');
+    updateRules();
+  });
+
+  return { takeToken: takeSetupToken, openSetup, clear: clearSecurity };
+}

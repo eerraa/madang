@@ -1,0 +1,1116 @@
+// 마당 작업 콘솔 — who gets in: this browser's own registration, and what a registered device lets in.
+// A new browser that has signed in gets 403 {error:'device_pending'} from /console/api/session. The registration screen names it,
+// requests registration and shows six digits, which the owner compares and allows in This PC settings or on a registered device.
+// A link from This PC settings (#enroll=, taken by app.js) registers it without that. A device that may approve gets ‘New connection’
+// (a Dot), ‘Devices’ and the confirmation every widening change needs, here for the whole console.
+// Every request goes through window.madangDeviceFetch (signed by device-proof.js). Nothing secret is stored in the browser: codes and
+// the invitation live in memory only, a password only until it is sent.
+//
+// window.madangTrust:
+//   enter({approved, leave, reason, invite}) shows the registration screen. approved() loads the session again and resolves
+//     when the console is shown; leave(message) signs out and returns to the sign-in screen.
+//   exit() hides the screen and stops polling.  active() tells whether it is shown.  invite(token) uses a link that came later.
+//   apply(access) marks the page for a registered browser ('view' | 'read' | 'work' | 'approve'), '' clears it.
+//   text(code) is the explanation of a device error code in the page language, or ''.
+//   bind(hooks) connects the console once.  send(path, payload, what) sends a change, with a confirmation where the server asks for one.
+//   connect() and devices() open their windows, resume() the one a dropped page had open.  waiting(n) marks requests, count() reads it.
+// English when the page sets window.madangEnglish === true before this script; Korean otherwise.
+'use strict';
+(() => {
+  const EN = window.madangEnglish === true;
+  const t = (ko, en) => EN ? en : ko;
+  const $ = id => document.getElementById(id);
+  const STATES = new Set(['new', 'pending', 'approved', 'denied', 'expired']);
+  const ACCESS = new Set(['view', 'read', 'work', 'approve']);
+  const CODE = /^\d{6}$/;
+  const TTL = 5 * 60 * 1000;
+  const POLL = 3000;
+  const NAME_MAX = 40;
+  const PC_PATH = window.madangPlaces?.security?.text || t('이 PC 설정 → 보안과 기기', 'This PC settings → Security and devices');
+  const DEVICE_PATH = window.madangPlaces?.devices?.text || t('콘솔 설정 → 브라우저와 휴대폰', 'Console settings → Browsers and phones');
+  // The two places that let something new in.
+  const PLACES = t('서버를 만든 PC의 ‘' + PC_PATH + '’나 이미 등록한 기기의 ‘' + DEVICE_PATH + '’',
+    '‘' + PC_PATH + '’ on the PC that created the server, or ‘' + DEVICE_PATH + '’ on a registered device');
+
+  const MESSAGES = {
+    device_pending: t('이 브라우저는 아직 등록되지 않았습니다. ' + PLACES + '에서 허용하세요.',
+      'This browser is not registered yet. Allow it in ' + PLACES + '.'),
+    device_clock: t('이 기기의 날짜와 시간을 자동으로 설정하고 동기화한 뒤 다시 시도하세요.',
+      'Turn on automatic date and time on this device, let it sync, then try again.'),
+    device_proof: t('기기 확인에 실패했습니다. 사이트 데이터가 지워졌을 수 있습니다. 다시 로그인해 이 브라우저를 다시 등록하세요.',
+      'The device check failed; site data may have been cleared. Sign in and register this browser again.'),
+    device_unavailable: t('이 브라우저에서 기기 키를 쓸 수 없습니다. 비공개 창이 아닌 일반 창에서, 최신 브라우저로 여세요.',
+      'This browser cannot use a device key. Use a normal (not private) window in an up-to-date browser.'),
+    device_access: t('이 기기의 권한으로는 할 수 없습니다. 권한을 바꾸려면 ' + PLACES + '에서 이 브라우저를 삭제하고 다시 등록하세요.',
+      'This device’s access does not allow this. To change it, remove this browser in ' + PLACES + ', then register it again.'),
+    pc_only: t('서버를 만든 PC의 ‘' + PC_PATH + '’에서만 할 수 있습니다.', 'Only in ‘' + PC_PATH + '’ on the PC that created the server.'),
+    locked: t('원격 접속이 잠겨 있습니다. 서버를 만든 PC의 ‘' + PC_PATH + '’에서 ‘잠금 풀기’를 누르세요.',
+      'Remote access is locked. Press ‘Unlock’ in ‘' + PC_PATH + '’ on the PC that created the server.')
+  };
+  const text = code => (typeof code === 'string' && Object.hasOwn(MESSAGES, code)) ? MESSAGES[code] : '';
+  const SIGN_IN_EXPIRED = t('로그인 확인 시간이 지났습니다. 다시 로그인하세요.', 'The sign-in check timed out. Sign in again.');
+
+  // ---------- server ----------
+
+  async function call(payload) {
+    const response = await window.madangDeviceFetch('/console/api/auth/trust', {
+      method: 'POST', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      headers: {Accept: 'application/json', 'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    }).catch(err => {
+      // device-proof.js could not sign with this browser's key; nothing was sent.
+      if (err?.message === 'device_unavailable') throw Object.assign(new Error('device_unavailable'), {status: 0, code: 'device_unavailable'});
+      throw err;
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      const code = typeof data?.error === 'string' ? data.error : '';
+      throw Object.assign(new Error(code || 'http_' + response.status), {status: response.status, code});
+    }
+    return read(data);
+  }
+
+  function read(data) {
+    if (!data || !STATES.has(data.state)) throw Object.assign(new Error('bad_state'), {status: 0, code: ''});
+    let expiresAt = null;
+    if (typeof data.expiresAt === 'number' && Number.isFinite(data.expiresAt)) {
+      expiresAt = data.expiresAt < 1e12 ? data.expiresAt * 1000 : data.expiresAt;
+    } else if (typeof data.expiresAt === 'string') {
+      const parsed = Date.parse(data.expiresAt);
+      if (Number.isFinite(parsed)) expiresAt = parsed;
+    }
+    return {state: data.state, code: typeof data.code === 'string' && CODE.test(data.code) ? data.code : '', expiresAt};
+  }
+
+  // ---------- default name ----------
+
+  function suggestName() {
+    const ua = navigator.userAgent || '';
+    const hints = navigator.userAgentData;
+    let os = hints?.platform || '';
+    if (!os) {
+      os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) ? 'iPad'
+        : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Mac OS X|Macintosh/.test(ua) ? 'Mac'
+        : /CrOS/.test(ua) ? 'ChromeOS' : /Linux/.test(ua) ? 'Linux' : '';
+    }
+    if (os === 'macOS') os = 'Mac';
+    const brands = (hints?.brands || []).map(b => b.brand);
+    const browser = brands.find(b => /Edge/.test(b)) ? 'Edge' : brands.find(b => /Whale/.test(b)) ? 'Whale'
+      : brands.find(b => /Chrome/.test(b)) ? 'Chrome'
+      : /Edg\//.test(ua) ? 'Edge' : /Whale\//.test(ua) ? 'Whale' : /SamsungBrowser\//.test(ua) ? 'Samsung Internet'
+      : /Firefox\/|FxiOS\//.test(ua) ? 'Firefox' : /Chrome\/|CriOS\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : '';
+    return [os, browser].filter(Boolean).join(' ') || t('내 브라우저', 'My browser');
+  }
+
+  function checkName(value) {
+    const name = value.replace(/\s+/g, ' ').trim();
+    if (!name) return [name, t('기기 이름을 입력하세요.', 'Enter a device name.')];
+    if ([...name].length > NAME_MAX) return [name, t('기기 이름은 ' + NAME_MAX + '자 이내로 입력하세요.', 'Use at most ' + NAME_MAX + ' characters for the device name.')];
+    if (/[\u0000-\u001f\u007f]/.test(name)) return [name, t('기기 이름에 쓸 수 없는 문자가 있습니다.', 'The device name contains characters that are not allowed.')];
+    return [name, ''];
+  }
+
+  // ---------- screen ----------
+
+  const s = {
+    on: false, state: '', code: '', expiresAt: 0, busy: false, poll: 0, tick: 0, hooks: null,
+    approving: false, warned: false, failures: 0, settling: 0, leaving: false, run: 0
+  };
+  let ui = null;
+
+  function bind() {
+    if (ui) return ui;
+    ui = {
+      root: $('trust'), title: $('trust-title'), lede: $('trust-lede'), live: $('trust-live'),
+      ask: $('trust-ask'), name: $('trust-name'), apply: $('trust-apply'), askMsg: $('trust-ask-msg'),
+      wait: $('trust-wait'), code: $('trust-code'), timer: $('trust-timer'), until: $('trust-until'),
+      stop: $('trust-stop'), result: $('trust-result'), resultText: $('trust-result-text'), retry: $('trust-retry'),
+      msg: $('trust-msg'), leave: $('trust-leave')
+    };
+    if (!ui.root) return (ui = null);
+    ui.ask.addEventListener('submit', event => {
+      event.preventDefault();
+      request('');
+    });
+    ui.name.addEventListener('input', () => {
+      ui.name.removeAttribute('aria-invalid');
+      say(ui.askMsg, '');
+    });
+    ui.stop.addEventListener('click', () => cancel(false));
+    ui.leave.addEventListener('click', () => cancel(true));
+    ui.retry.addEventListener('click', () => {
+      if (s.busy) return;
+      if (s.state === 'error') return check(true);
+      show('new');
+      ui.name.focus();
+      ui.name.select();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (s.on && !document.hidden && s.state === 'pending') check(false);
+    });
+    return ui;
+  }
+
+  function say(node, value, tone) {
+    if (tone) node.dataset.tone = tone;
+    else delete node.dataset.tone;
+    if (node.textContent !== value) node.textContent = value;
+  }
+  function announce(value) {
+    ui.live.textContent = '';
+    if (value) requestAnimationFrame(() => { ui.live.textContent = value; });
+  }
+
+  function lock(locked) {
+    s.busy = locked;
+    for (const b of [ui.apply, ui.stop, ui.retry]) {
+      b.disabled = locked;
+      b.setAttribute('aria-busy', String(locked));
+    }
+    ui.name.readOnly = locked;
+    ui.leave.disabled = s.leaving || (locked && s.state !== 'pending');
+  }
+
+  function stopTimers() {
+    clearTimeout(s.poll);
+    clearInterval(s.tick);
+    s.poll = s.tick = 0;
+  }
+
+  // One screen at a time: the name form, the code to register, or the outcome with a retry.
+  function show(state, extra = '') {
+    s.state = state;
+    stopTimers();
+    ui.ask.hidden = state !== 'new';
+    ui.wait.hidden = state !== 'pending';
+    ui.result.hidden = !['denied', 'expired', 'error', 'checking', 'leaving'].includes(state);
+    ui.retry.hidden = state === 'checking' || state === 'leaving';
+    ui.root.dataset.state = state;
+    ui.root.setAttribute('aria-busy', String(state === 'checking' || state === 'leaving'));
+    ui.stop.hidden = state !== 'pending';
+    ui.leave.hidden = state === 'leaving';
+    setText(ui.leave, state === 'pending' ? t('요청 취소하고 로그아웃', 'Cancel request and sign out') : t('취소하고 로그아웃', 'Cancel and sign out'));
+    if (state === 'new') {
+      setText(ui.title, t('이 브라우저 등록', 'Register this browser'));
+      setText(ui.lede, t('처음 쓰는 브라우저는 한 번 등록해야 콘솔을 열 수 있습니다. 알아보기 쉬운 이름으로 요청하세요.',
+        'A new browser has to be registered once before it can open the console. Give it a name you will recognize.'));
+      if (!ui.name.value) ui.name.value = suggestName();
+      setText(ui.apply, t('등록 요청', 'Request registration'));
+    } else if (state === 'pending') {
+      setText(ui.title, t('번호를 확인하고 허용하세요', 'Compare the number and allow it'));
+      setText(ui.lede, t('아래 두 곳 중 한 곳에서 번호가 같은지 확인하고 허용하세요. 그러면 이 화면이 저절로 넘어갑니다.',
+        'In one of the two places below, check that the number is the same and allow it. This screen then moves on by itself.'));
+      paintCode();
+      countdown();
+      checkLater(POLL);
+    } else if (state === 'denied') {
+      setText(ui.title, t('등록되지 않았습니다', 'Not registered'));
+      setText(ui.lede, '');
+      setText(ui.resultText, t('요청이 거절됐습니다. 직접 보낸 요청이라면 다시 요청하고 이름과 번호를 확인하세요.',
+        'The request was denied. If you sent it, request again and check the name and number.'));
+      setText(ui.retry, t('다시 요청', 'Request again'));
+    } else if (state === 'expired') {
+      setText(ui.title, t('번호가 만료됐습니다', 'The number has expired'));
+      setText(ui.lede, '');
+      setText(ui.resultText, t('5분이 지나 번호가 만료됐습니다. 다시 요청하면 새 번호가 나옵니다.',
+        'The number expired after 5 minutes. Request again for a new one.'));
+      setText(ui.retry, t('새 번호 요청', 'Request a new number'));
+    } else if (state === 'checking') {
+      setText(ui.title, extra ? t('이 브라우저 확인 중', 'Checking this browser') : t('등록됐습니다', 'Registered'));
+      setText(ui.lede, '');
+      setText(ui.resultText, extra || t('콘솔을 여는 중입니다…', 'Opening the console…'));
+    } else if (state === 'leaving') {
+      setText(ui.title, t('로그아웃하는 중', 'Signing out'));
+      setText(ui.lede, '');
+      setText(ui.resultText, t('이 브라우저의 로그인을 정리하고 있습니다…', 'Clearing this browser\'s sign-in…'));
+    } else if (state === 'error') {
+      setText(ui.title, t('등록 상태를 확인하지 못했습니다', 'Could not check the registration'));
+      setText(ui.lede, '');
+      setText(ui.resultText, extra || t('연결 상태를 확인하고 다시 시도하세요.', 'Check the connection and try again.'));
+      setText(ui.retry, t('다시 확인', 'Check again'));
+    }
+  }
+  function setText(node, value) {
+    if (node.textContent !== value) node.textContent = value;
+  }
+
+  function paintCode() {
+    const code = s.code;
+    setText(ui.code, code ? code.slice(0, 3) + ' ' + code.slice(3) : '––– –––');
+    ui.code.setAttribute('aria-label', code ? t('확인 번호 ', 'Confirmation number ') + code.split('').join(' ') : t('확인 번호 없음', 'No confirmation number'));
+    if (!code) say(ui.msg, t('번호를 다시 보여 줄 수 없습니다. 취소하고 다시 요청하세요.', 'The number cannot be shown again. Cancel and request again.'));
+  }
+
+  // The server's deadline, kept within the code's 5 minutes so a skewed clock cannot stretch it.
+  function deadline(at) {
+    const now = Date.now();
+    return at && at > now ? Math.min(at, now + TTL) : now + TTL;
+  }
+
+  function countdown() {
+    const paint = () => {
+      const left = Math.max(0, s.expiresAt - Date.now());
+      const sec = Math.ceil(left / 1000);
+      setText(ui.timer, Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'));
+      ui.wait.classList.toggle('is-urgent', left <= 60000);
+      if (left <= 60000 && left > 0 && !s.warned) {
+        s.warned = true;
+        announce(t('확인 번호가 1분 뒤 만료됩니다.', 'The confirmation number expires in 1 minute.'));
+      }
+      if (left <= 0) {
+        clearInterval(s.tick);
+        s.tick = 0;
+        setText(ui.until, t('시간이 지났습니다. 서버에 확인하는 중…', 'Time is up. Checking with the server…'));
+        check(false);
+      }
+    };
+    const until = new Date(s.expiresAt);
+    const clock = window.madangDate ? window.madangDate.clock(until)
+      : until.getHours().toString().padStart(2, '0') + ':' + until.getMinutes().toString().padStart(2, '0');
+    setText(ui.until, t(clock + '까지 유효', 'Valid until ' + clock));
+    paint();
+    s.tick = setInterval(paint, 1000);
+  }
+
+  // ---------- flow ----------
+
+  // While the code is on screen. A hidden tab asks nothing: the visibilitychange handler above asks at once when it is seen again.
+  function checkLater(ms) {
+    clearTimeout(s.poll);
+    if (!document.hidden) s.poll = setTimeout(() => check(false), ms);
+  }
+  // Apply a state answer from the server; only the latest run may change the screen.
+  function land(result, run, fromRequest) {
+    if (!s.on || run !== s.run) return;
+    s.failures = 0;
+    if (result.state === 'pending') {
+      const fresh = !!result.code && result.code !== s.code;
+      s.code = result.code || s.code;
+      if (s.state !== 'pending' || fresh || fromRequest) {
+        s.expiresAt = deadline(result.expiresAt);
+        s.warned = false;
+        say(ui.msg, '');
+        show('pending');
+        if (s.code) announce(t('확인 번호 ' + s.code.split('').join(' ') + '. 5분 안에 허용하세요.',
+          'Confirmation number ' + s.code.split('').join(' ') + '. Allow it within 5 minutes.'));
+        ui.code.focus();
+      } else {
+        checkLater(POLL);
+      }
+      return;
+    }
+    s.code = '';
+    if (result.state === 'approved') return approved();
+    if (result.state === 'new') {
+      show('new');
+      if (!fromRequest) ui.name.focus();
+      return;
+    }
+    show(result.state);
+    announce(ui.resultText.textContent);
+    ui.retry.focus();
+  }
+
+  async function approved() {
+    if (s.approving) return;
+    s.approving = true;
+    show('checking');
+    announce(t('등록됐습니다. 콘솔을 여는 중입니다.', 'Registered. Opening the console.'));
+    const run = s.run;
+    try {
+      await s.hooks.approved();
+      if (run === s.run) exit();
+    } catch (err) {
+      if (!s.on || run !== s.run) return;
+      if (err?.status === 401) return leave(SIGN_IN_EXPIRED);
+      if (err?.code === 'device_proof' || err?.code === 'device_unavailable') return leave(text(err.code));
+      // Still pending on the server (registration racing the read): keep checking for a moment.
+      if (err?.code === 'device_pending' && ++s.settling <= 3) {
+        show('error', t('등록을 반영하는 중입니다. 잠시 후 다시 확인합니다…', 'Applying the registration. Checking again shortly…'));
+        s.poll = setTimeout(() => check(false), POLL);
+      } else if (err?.code === 'device_pending') {
+        show('error', t('등록됐지만 아직 반영되지 않았습니다. 잠시 뒤 다시 확인을 누르세요.',
+          'Registered, but not in effect here yet. Press Check again in a moment.'));
+      } else show('error', text(err?.code) || t('등록됐지만 콘솔을 열지 못했습니다. 연결을 확인하고 다시 확인을 누르세요.',
+        'Registered, but the console could not open. Check the connection and press Check again.'));
+    } finally {
+      s.approving = false;
+    }
+  }
+
+  function failed(err, run, where) {
+    if (!s.on || run !== s.run) return;
+    if (err?.status === 401) return leave(SIGN_IN_EXPIRED);
+    const code = err?.code || '';
+    if (code === 'device_proof' || code === 'device_unavailable') {
+      show('error', text(code));
+      ui.retry.hidden = true;
+      ui.leave.focus();
+      return;
+    }
+    const message = text(code) || (err?.status === 429 ? t('요청이 너무 많습니다. 잠시 뒤 다시 시도하세요.', 'Too many requests. Try again in a moment.')
+      : err?.status >= 400 && err.status < 500 ? t('요청을 처리하지 못했습니다. (', 'The request could not be processed. (') + err.status + ')'
+      : t('서버에 연결하지 못했습니다. 연결 상태를 확인하세요.', 'Could not reach the server. Check the connection.'));
+    if (where === 'request') {
+      say(ui.askMsg, message);
+      return;
+    }
+    if (s.state === 'pending') {
+      // A dropped poll is not an answer; keep the code on screen and try again with a growing gap.
+      s.failures++;
+      say(ui.msg, message + (err?.status ? '' : t(' 다시 확인하는 중…', ' Checking again…')));
+      checkLater(Math.min(30000, POLL * 2 ** s.failures));
+      return;
+    }
+    show('error', message);
+  }
+
+  async function check(manual) {
+    if (!s.on || (s.busy && manual)) return;
+    clearTimeout(s.poll);
+    const run = s.run;
+    if (manual) lock(true);
+    try {
+      const result = await call({action: 'status'});
+      land(result, run, false);
+    } catch (err) {
+      failed(err, run, 'status');
+    } finally {
+      if (manual && run === s.run) lock(false);
+    }
+  }
+
+  // invite: the token of a link from the PC. It registers this browser at once, under the suggested name; used up or too old,
+  // the request goes the ordinary way.
+  async function request(invite) {
+    if (!s.on || s.busy) return;
+    if (invite) show('checking', t('이 브라우저를 등록하는 중…', 'Registering this browser…'));
+    const [name, problem] = checkName(invite ? suggestName() : ui.name.value);
+    if (problem) {
+      ui.name.setAttribute('aria-invalid', 'true');
+      say(ui.askMsg, problem);
+      ui.name.focus();
+      return;
+    }
+    ui.name.value = name;
+    say(ui.askMsg, '');
+    const run = s.run;
+    lock(true);
+    setText(ui.apply, t('요청하는 중…', 'Requesting…'));
+    try {
+      const result = await call({action: 'request', name, ...(invite && {invite})});
+      land(result, run, true);
+    } catch (err) {
+      if (invite && run === s.run) show('new');
+      failed(err, run, 'request');
+    } finally {
+      if (run === s.run) {
+        lock(false);
+        if (s.state === 'new') setText(ui.apply, t('등록 요청', 'Request registration'));
+      }
+    }
+  }
+
+  // Withdraw a pending request; with signOut, also leave the sign-in.
+  async function cancel(signOut) {
+    if (!s.on || (s.busy && !signOut)) return;
+    if (s.leaving) return;
+    const run = s.run;
+    const wasPending = s.state === 'pending';
+    stopTimers();
+    lock(true);
+    if (signOut) ui.leave.disabled = true;
+    if (wasPending) {
+      try {
+        await call({action: 'cancel'});
+      } catch (err) {
+        if (run !== s.run) return;
+        if (err?.status === 401) return leave(SIGN_IN_EXPIRED, signOut);
+        if (!signOut) {
+          if (run !== s.run) return;
+          lock(false);
+          say(ui.msg, t('요청을 취소하지 못했습니다. 연결 상태를 확인하고 다시 시도하세요.', 'Could not cancel the request. Check the connection and try again.'));
+          checkLater(POLL);
+          return;
+        }
+      }
+    }
+    if (run !== s.run) return;
+    if (signOut) return leave(wasPending ? t('등록 요청을 취소하고 로그아웃했습니다.', 'Registration request cancelled and signed out.') : t('로그아웃했습니다.', 'Signed out.'), true);
+    lock(false);
+    s.code = '';
+    show('new');
+    announce(t('등록 요청을 취소했습니다.', 'Registration request cancelled.'));
+    ui.name.focus();
+  }
+
+  // Sign out through app.js (signed POST auth/logout), keeping this screen locked until it is done.
+  async function leave(message, signOut = false) {
+    const hooks = s.hooks, run = s.run;
+    if (!hooks || s.leaving) return;
+    s.leaving = true;
+    stopTimers();
+    lock(true);
+    show('leaving');
+    try {
+      await hooks.leave(message, signOut);
+    } finally {
+      if (run === s.run) exit();
+    }
+  }
+
+  // ---------- entry ----------
+
+  function enter(hooks) {
+    if (!bind()) return false;
+    s.run++;
+    s.hooks = hooks;
+    s.on = true;
+    s.code = '';
+    s.expiresAt = 0;
+    s.failures = 0;
+    s.warned = false;
+    s.approving = false;
+    s.leaving = false;
+    s.settling = 0;
+    lock(false);
+    say(ui.msg, hooks.reason === 'revoked'
+      ? t('이 브라우저의 등록이 해제되거나 만료됐습니다. 계속 쓰려면 다시 등록하세요.',
+        'This browser’s registration was removed or expired. Register again to continue.') : '');
+    say(ui.askMsg, '');
+    ui.root.hidden = false;
+    ui.title.focus();
+    if (hooks.invite) request(hooks.invite);
+    else {
+      show('checking', t('등록 상태를 확인하는 중…', 'Checking the registration…'));
+      check(false);
+    }
+    return true;
+  }
+
+  function exit() {
+    s.run++;
+    s.on = false;
+    s.hooks = null;
+    s.code = '';
+    s.leaving = false;
+    stopTimers();
+    if (!ui) return;
+    lock(false);
+    ui.root.hidden = true;
+    ui.code.textContent = '';
+    ui.live.textContent = '';
+    say(ui.msg, '');
+    say(ui.askMsg, '');
+  }
+
+  function apply(access) {
+    const root = document.documentElement;
+    if (ACCESS.has(access)) {
+      root.dataset.trust = 'on';
+      root.dataset.access = access;
+    } else {
+      delete root.dataset.trust;
+      delete root.dataset.access;
+    }
+    if (access !== 'approve') owner.waiting(0);
+  }
+
+  const owner = (() => {
+    // ---------- a signed-in device that may let others in ----------
+
+    // Set once by app.js: {request(path, payload, controller), csrf(), accepts(), ask(question) -> boolean, tell(text), expired(), leave(text)}.
+    let app = null;
+    const list = v => Array.isArray(v) ? v : [];
+    const LOOPBACK = /^(localhost|.+\.localhost|127(\.\d{1,3}){3}|\[::1\]|::1)$/i.test(location.hostname);
+
+    function el(tag, attrs, ...kids) {
+      const node = document.createElement(tag);
+      for (const [name, v] of Object.entries(attrs || {})) {
+        if (name === 'on') for (const [type, run] of Object.entries(v)) node.addEventListener(type, run);
+        else if (v != null && v !== false) node.setAttribute(name, v === true ? '' : String(v));
+      }
+      node.append(...kids.flat(3).filter(kid => kid != null && kid !== false && kid !== ''));
+      return node;
+    }
+
+    function sheet(id, title, close) {
+      const body = el('div', {class: 'sheet-body dev-body'}), buttons = el('div', {class: 'dev-buttons'});
+      const note = el('p', {class: 'dev-note', role: 'status'});
+      const dialog = el('dialog', {id, class: 'dev-dialog', 'aria-labelledby': id + '-title'},
+        el('div', {class: 'sheet'},
+          el('header', {class: 'sheet-head'}, el('h2', {id: id + '-title', tabindex: '-1'}, title)),
+          el('div', {class: 'sheet-scroll'}, body),
+          el('footer', {class: 'sheet-foot dev-foot'}, note, buttons)));
+      dialog.addEventListener('close', () => {
+        dialog.remove();
+        close();
+      }, {once: true});
+      document.body.append(dialog);
+      return {dialog, body, note, buttons};
+    }
+
+    // ---------- the confirmation ----------
+
+    // The one way a change is sent that may need its owner. The server says when: it refuses with confirm_required and names the
+    // way. The passkey or the master password then stands for exactly this request, which is sent again byte for byte.
+    // what: the change in one sentence, shown while asking.
+    async function send(path, payload, what) {
+      const body = JSON.stringify(payload);
+      for (let said = ''; ; said = t('확인한 시간이 지났습니다. 다시 확인하세요.', 'The confirmation ran out. Confirm again.')) {
+        try {
+          return await app.request(path, body);
+        } catch (err) {
+          if (err?.status !== 403 || err.code !== 'confirm_required') throw err;
+          const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('/console/api/' + path + '\n' + body));
+          await confirm(err.confirm, [...new Uint8Array(hash)].map(v => v.toString(16).padStart(2, '0')).join(''), what, said);
+        }
+      }
+    }
+
+    function confirm(way, digest, what, said) {
+      return new Promise((resolve, reject) => {
+        const usable = window.madangPasskeys === true;
+        let typed = way === 'password' || (way === 'either' && !usable), busy = false;
+        let outcome = Object.assign(new Error(t('확인을 취소했습니다. 바뀐 것은 없습니다.', 'Confirmation cancelled. Nothing changed.')), {status: -1, cancelled: true});
+        // Made for this one question and gone with it, so no password stays in the page.
+        const field = el('input', {type: 'password', id: 'trust-confirm-password', maxlength: 128, autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
+          enterkeyhint: 'done', 'aria-describedby': 'trust-confirm-msg',
+          // Never filled in by itself: Safari waits for the owner anyway, and would offer a made-up password for a new one.
+          autocomplete: 'GestureEvent' in window ? 'current-password' : 'new-password'});
+        const msg = el('p', {id: 'trust-confirm-msg', class: 'form-msg', role: 'alert'}, said);
+        const lede = el('p', {class: 'dev-small'});
+        const label = el('label', {class: 'field', for: 'trust-confirm-password'}, t('마스터 비밀번호', 'Master password'));
+        const box = el('form', {class: 'dev-secret', novalidate: true, on: {submit: event => { event.preventDefault(); run(); }}}, label, field);
+        const cancel = el('button', {type: 'button', class: 'quiet', on: {click: () => ui.dialog.close()}}, t('취소', 'Cancel'));
+        const other = el('button', {type: 'button', on: {click: () => { typed = !typed; say(msg, ''); paint(true); }}});
+        const go = el('button', {type: 'button', class: 'primary', on: {click: () => run()}});
+        const ui = sheet('trust-confirm', t('본인 확인', 'Confirm it is you'), () => {
+          field.value = '';
+          if (outcome) reject(outcome);
+          else resolve();
+        });
+        ui.body.append(el('p', {class: 'dev-what'}, what), lede, box, msg);
+        ui.buttons.append(cancel, other, go);
+
+        function paint(focus) {
+          const none = !typed && !usable;
+          setText(lede, none ? t('이 브라우저에서는 패스키를 쓸 수 없습니다. 패스키를 쓰는 기기에서 하세요.', 'This browser cannot use passkeys. Do this on a device that can.')
+            : typed ? t('마스터 비밀번호를 넣으면 바로 적용합니다.', 'Enter the master password to apply it now.')
+            : t('지문·얼굴 인식이나 화면 잠금으로 확인하면 바로 적용합니다.', 'Confirm with fingerprint, face or screen lock to apply it now.'));
+          box.hidden = !typed;
+          field.disabled = busy;
+          other.hidden = way !== 'either' || !usable;
+          setText(other, typed ? t('패스키로 확인', 'Use the passkey') : t('비밀번호로 확인', 'Use the password'));
+          go.hidden = none;
+          setText(go, busy ? t('확인하는 중…', 'Confirming…') : typed ? t('확인', 'Confirm') : t('패스키로 확인', 'Confirm with passkey'));
+          go.disabled = other.disabled = busy;
+          if (focus) (none ? cancel : typed ? field : go).focus();
+        }
+
+        async function run() {
+          if (busy) return;
+          const password = field.value;
+          field.value = '';
+          if (typed && !password) {
+            say(msg, t('마스터 비밀번호를 입력하세요.', 'Enter the master password.'));
+            return field.focus();
+          }
+          busy = true;
+          say(msg, '');
+          paint();
+          try {
+            if (typed) await app.request('auth/confirm/password', {password, digest});
+            else await window.madangConfirm({digest}, app.csrf());
+            outcome = null;
+            ui.dialog.close();
+          } catch (err) {
+            // Closed meanwhile: the answer no longer matters.
+            if (!ui.dialog.isConnected) return;
+            const code = err?.code || err?.message || '';
+            if (code === 'unauthenticated') {
+              outcome = err;
+              return ui.dialog.close();
+            }
+            // The passkeys were removed, or the owner has just asked for one each time.
+            if (code === 'not_enrolled' && way !== 'passkey') { way = 'password'; typed = true; }
+            if (code === 'passkey_required') { way = 'passkey'; typed = false; }
+            say(msg, code === 'not_enrolled' ? t('등록된 패스키가 없습니다.', 'No passkey is registered.') + (typed ? t(' 비밀번호로 확인하세요.', ' Use the password.') : '')
+              : code === 'passkey_required' ? t('이 서버는 패스키로 확인해야 합니다.', 'This server asks for the passkey.')
+              : code === 'rate_limited' || err?.status === 429 ? t('시도가 너무 많습니다. 잠시 뒤 다시 시도하세요.', 'Too many attempts. Try again in a moment.')
+              : ['NotAllowedError', 'AbortError', 'cancelled'].includes(code) ? t('패스키 확인이 취소됐거나 시간이 지났습니다. 다시 시도하세요.', 'The passkey check was cancelled or timed out. Try again.')
+              : typed && err?.status === 401 ? t('비밀번호가 맞지 않습니다.', 'The password is incorrect.')
+              : err?.status >= 400 && !typed ? t('패스키를 확인하지 못했습니다. 다시 시도하세요.', 'Could not check the passkey. Try again.')
+              : text(code) || t('확인하지 못했습니다. 연결 상태를 확인하고 다시 시도하세요.', 'Could not confirm. Check the connection and try again.'));
+          }
+          busy = false;
+          // To the next try, unless the owner is at 'Cancel' by now.
+          paint(document.activeElement !== cancel);
+        }
+
+        ui.dialog.showModal();
+        paint(true);
+      });
+    }
+
+    // ---------- ‘New connection’ and ‘Browsers and phones’ ----------
+
+    // One window at a time. GET security says what waits, and is asked only while a window is open on a visible page; a page that
+    // comes back into view asks at once.
+    const EVERY = {accept: 2, finish: 4, devices: 6};   // seconds
+    const LOW = 60000;       // from here on the time can be started again, before it has run out
+    const REST = 1000;       // the buttons rest after they changed or moved: a press meant for one never lands on another
+    const LATE = 180000;     // an allowed sign-in that has not come through by then does not come any more
+    const CONNECTOR = 'madang';
+    const NEW = t('새 연결', 'New connection'), DEVICES = t('브라우저와 휴대폰', 'Browsers and phones');
+    const HOST_DOT = window.madangPlaces?.dot?.text || t('이 PC 설정 → Dot', 'This PC settings → Dot');
+    const LEVELS = [
+      ['approve', t('작업 지시와 승인', 'Assign and approve'), t('승인하고, 새 기기와 Dot을 허용하고, 프로젝트와 방을 관리합니다.', 'Approves, lets new devices and Dots in, and manages projects and rooms.')],
+      ['work', t('작업 지시', 'Assign tasks'), t('파일 수정도 맡깁니다. 승인은 다른 기기에서 합니다.', 'Can assign file changes too. Approvals happen on another device.')],
+      ['read', t('질문·분석', 'Ask and analyze'), t('질문과 분석만 맡깁니다. 파일은 바꾸지 못합니다.', 'Questions and analysis only. No file changes.')],
+      ['view', t('기록만 보기', 'View only'), t('기록과 결과만 봅니다.', 'Sees history and results only.')]
+    ];
+    const levelName = id => LEVELS.find(level => level[0] === id)?.[1] || id;
+    let panel = null, asking = null, beat = 0, held = false, closing = null, count = 0;
+
+    const resting = () => performance.now() < panel.rest;
+    const spell = code => code.slice(0, 3) + ' ' + code.slice(3);
+    function leftText(ms) {
+      const s = Math.max(0, Math.ceil((ms - Date.now()) / 1000)), m = Math.floor(s / 60);
+      if (EN) return (m ? m + ' min ' : '') + s % 60 + ' s left';
+      return (m ? m + '분 ' : '') + s % 60 + '초 남음';
+    }
+    function explain(err) {
+      if (err?.cancelled) return err.message;
+      if (!err?.status) return t('서버에 연결하지 못했습니다. 연결 상태를 확인하세요.', 'Could not reach the server. Check the connection.');
+      if (err.status === 429) return t('요청이 너무 많습니다. 잠시 뒤 다시 시도하세요.', 'Too many requests. Try again in a moment.');
+      return text(err.code) || window.madangErrorCode?.(err.code) || (/[ㄱ-힣]/.test(err.message) ? window.madangError?.(err.message) || err.message
+        : t('요청을 처리하지 못했습니다. (', 'The request could not be processed. (') + err.status + ')');
+    }
+
+    // A phone may drop this page while the owner is in ChatGPT and load it anew. That the window was open, and for which Dot, is
+    // kept for this tab only; there is nothing secret in it.
+    const KEEP = 'madang.connect', KEEP_MS = 900000;
+    function keep() {
+      try {
+        if (panel?.kind !== 'connect') sessionStorage.removeItem(KEEP);
+        else sessionStorage.setItem(KEEP, JSON.stringify({label: panel.done?.label || '', request: panel.done?.request || '', at: panel.done?.at || Date.now()}));
+      } catch { /* Storage may be blocked. */ }
+    }
+    function resume() {
+      let was = null;
+      try { was = JSON.parse(sessionStorage.getItem(KEEP)); } catch { /* Not ours. */ }
+      if (typeof was?.label === 'string' && Date.now() - was.at < KEEP_MS) openPanel('connect', was);
+    }
+
+    function openPanel(kind, was = null) {
+      if (panel || !app?.accepts() || (kind === 'connect' && LOOPBACK)) return;
+      const view = sheet('trust-' + kind, kind === 'connect' ? NEW : DEVICES, closed);
+      panel = {kind, dialog: view.dialog, body: view.body, buttons: view.buttons, line: view.note, tick: 0, busy: '', note: null, rest: 0, seen: null, requests: [], err: '', html: null, later: false,
+        until: 0, free: [], pick: '', starting: false, low: false, copied: '', done: was?.label && was.request ? {label: was.label, request: was.request, at: was.at, connected: false, subscribed: false} : null,
+        devices: null, access: new Map()};
+      beat = setInterval(second, 1000);
+      view.dialog.showModal();
+      keep();
+      if (kind === 'connect' && !panel.done) {
+        if (!was) copy('address', true);
+        accept();
+      } else ask();
+      draw();
+      view.dialog.querySelector('h2').focus();
+    }
+    function closed() {
+      const p = panel;
+      clearInterval(beat);
+      asking?.abort();
+      panel = asking = null;
+      held = false;
+      keep();
+      // Nobody waits any more: stop accepting. With a request still open the time runs on, and opening the window shows it again.
+      if (p.kind === 'connect' && !p.done && p.until > Date.now() && !p.requests.length && app.accepts())
+        closing = app.request('security', {action: 'accept-close'}).catch(() => {});
+    }
+
+    // ---------- what the server says ----------
+
+    function rest() {
+      const p = panel;
+      p.rest = performance.now() + REST;
+      setTimeout(() => { if (panel === p) draw(); }, REST + 20);
+    }
+    function show(requests) {
+      const p = panel, was = p.seen, ids = requests.map(q => q.id);
+      Object.assign(p, {requests, seen: ids});
+      if (!was || was.join() === ids.join()) return;
+      rest();
+      if (ids.some(id => !was.includes(id))) p.note = {came: true, text: p.kind === 'connect' ? t('연결 요청이 왔습니다.', 'A connection request arrived.')
+        : t('새 브라우저가 허용을 기다립니다.', 'A new browser waits to be let in.')};
+      else if (p.note?.came && !ids.length) p.note = null;
+    }
+    const readable = q => typeof q?.id === 'string' && CODE.test(q.code);
+    // The browsers that wait to be let in. The page says how many, with this window or without it.
+    function browsersOf(r) {
+      const browsers = list(r?.requests).filter(readable);
+      waiting(browsers.length);
+      return browsers;
+    }
+    function take(r) {
+      const p = panel, browsers = browsersOf(r);
+      if (Array.isArray(r?.free)) p.free = r.free.filter(label => typeof label === 'string');
+      if (p.kind === 'devices') {
+        p.err = '';
+        p.devices = list(r?.devices).filter(d => typeof d?.id === 'string');
+        return show(browsers);
+      }
+      if (p.done) {
+        if (r?.dot?.label === p.done.label) Object.assign(p.done, {connected: r.dot.connected === true, subscribed: r.dot.subscribed === true,
+          texts: {shared: r.dot.instructions, subscribe: r.dot.subscribe}});
+        return;
+      }
+      p.until = r?.accept?.left > 0 ? Date.now() + r.accept.left : 0;
+      show(p.until ? list(r.accept.requests).filter(readable) : []);
+    }
+    async function ask() {
+      const p = panel, request = p.done?.request;
+      if (p.busy || p.starting) return;
+      asking?.abort();
+      const mine = asking = new AbortController();
+      try {
+        const r = await app.request('security' + (request ? '?request=' + encodeURIComponent(request) : ''), null, mine);
+        if (asking !== mine) return;
+        take(r);
+      } catch (err) {
+        if (asking !== mine) return;
+        if (err?.status === 401) return app.expired();
+        // The next question tries again; only a window with nothing to show yet says why.
+        if (p.kind === 'devices' && !p.devices) p.err = explain(err);
+      } finally {
+        if (asking === mine) asking = null;
+      }
+      draw();
+    }
+    function second() {
+      const p = panel;
+      if (document.hidden) return;
+      paintTime();
+      if (p.busy || p.starting) return;
+      if (p.kind === 'devices') {
+        if (p.requests.some(q => q.expiresAt <= Date.now())) { show(p.requests.filter(q => q.expiresAt > Date.now())); draw(); }
+      } else if (!p.done && p.until) {
+        if (p.until <= Date.now()) { p.until = 0; show([]); draw(); }
+        else if (!p.low && p.until - Date.now() <= LOW) { p.low = true; rest(); draw(); }   // ‘Start again’ comes in and moves the other buttons.
+      }
+      const every = p.kind === 'devices' ? EVERY.devices : p.done ? EVERY.finish : EVERY.accept;
+      if (++p.tick % every || asking || (p.kind === 'connect' && (p.done ? p.done.subscribed : !p.until))) return;
+      ask();
+    }
+    // An answer that was on its way when the page went out of view may never come: ask anew.
+    document.addEventListener('visibilitychange', () => {
+      held = false;
+      if (!panel || document.hidden) return;
+      if (panel.kind === 'connect' && panel.err) accept();
+      else ask();
+    });
+
+    // One thing at a time; what comes back is the new state. false: it did not go through, and the note says why.
+    async function act(doing, payload, what) {
+      const p = panel, key = document.activeElement?.dataset?.key;
+      if (p.busy || resting()) return null;
+      asking?.abort();
+      asking = null;
+      Object.assign(p, {busy: doing, note: null});
+      draw();
+      try {
+        const r = what ? await send('security', payload, what) : await app.request('security', payload);
+        if (panel !== p) {
+          browsersOf(r);
+          return null;
+        }
+        p.busy = '';
+        return r;
+      } catch (err) {
+        if (panel !== p) return null;
+        p.busy = '';
+        if (err?.status === 401) {
+          app.expired();
+          return null;
+        }
+        p.note = {tone: err.cancelled ? '' : 'bad', text: explain(err)};
+        return false;
+      } finally {
+        if (panel === p) {
+          draw();
+          focus(key);
+        }
+      }
+    }
+    function focus(key) {
+      if (key && panel && !panel.dialog.contains(document.activeElement)) panel.dialog.querySelector('[data-key="' + CSS.escape(key) + '"]')?.focus();
+    }
+    async function deny(q) {
+      const r = await act(t('거절하는 중…', 'Denying…'), {action: 'deny', id: q.id});
+      if (!r) return;
+      take(r);
+      panel.note = {text: t('거절했습니다.', 'Denied.')};
+      draw();
+    }
+
+    // ---------- ‘New connection’ ----------
+
+    // Starts the five minutes, or starts them again. The answer also says which names are free.
+    async function accept() {
+      const p = panel;
+      asking?.abort();
+      asking = null;
+      Object.assign(p, {starting: true, low: false, err: ''});
+      draw();
+      try {
+        await closing;
+        const r = await app.request('security', {action: 'accept'});
+        if (panel !== p) return;
+        take(r);
+        keep();
+      } catch (err) {
+        if (panel !== p) return;
+        if (err?.status === 401) return app.expired();
+        p.err = explain(err);
+      }
+      p.starting = false;
+      draw();
+    }
+    const pick = () => panel.free.includes(panel.pick) ? panel.pick : panel.free[0] || '';
+    async function allow(q) {
+      const p = panel, label = pick();
+      if (!label) return;
+      const r = await act(t('허용하는 중…', 'Allowing…'), {action: 'approve', id: q.id, dot: label}, t('ChatGPT를 ‘' + label + '’ 이름으로 연결합니다.', 'Connects ChatGPT as “' + label + '”.'));
+      if (r) {
+        Object.assign(p, {until: 0, requests: [], done: {label, request:q.id, connected: false, subscribed: false, at: Date.now()}});
+        take(r);
+        keep();
+        draw();
+        p.dialog.querySelector('[data-step="3"] h3').focus();
+      } else if (r === false && p.note.tone) {
+        // Somebody took the name, or the request ended: show what there is now.
+        const note = p.note;
+        await accept();
+        if (panel !== p || p.err) return;
+        p.note = p.requests.some(x => x.id === q.id) ? note : {tone: 'bad', text: t('이 요청은 이미 끝났습니다. ChatGPT에서 ‘연결’을 다시 누르세요.', 'This request has ended. Press “Connect” in ChatGPT again.')};
+        draw();
+      }
+    }
+    const address = () => location.origin + '/mcp';
+    const copyValue = key => ({address: address(), name: CONNECTOR, ...panel.done?.texts})[key];
+    async function copy(key, quiet) {
+      const p = panel;
+      try {
+        await navigator.clipboard.writeText(copyValue(key));
+        p.copied = key;
+        p.byHand = '';
+        if (p.note?.copy) p.note = null;
+      } catch {
+        if (quiet) return;
+        if (panel !== p) return;
+        // The two Dot texts are only shown when they have to be copied by hand.
+        p.byHand = p.mark = key;
+        p.note = {copy: true, tone: 'bad', text: t('복사가 막혔습니다. 선택된 글을 직접 복사하세요.', 'Copying was blocked. Copy the selected text yourself.')};
+      }
+      if (panel === p) draw();
+    }
+
+    // off: it cannot be pressed now, but keeps the focus.
+    const button = (key, label, run, {cls, off, says} = {}) => el('button', {type: 'button', class: cls, 'data-key': key, 'aria-label': says, 'aria-disabled': off ? 'true' : null,
+      on: {click: event => { if (event.currentTarget.getAttribute('aria-disabled') !== 'true') run(); }}}, label);
+    const warn = value => el('p', {class: 'callout', role: 'alert'}, value);
+    const actions = (...kids) => el('div', {class: 'dev-actions'}, kids);
+    const number = q => el('p', {class: 'dev-number', 'aria-label': t('확인 번호 ', 'Confirmation number ') + q.code.split('').join(' ')}, spell(q.code));
+    const time = until => el('span', {class: 'dev-left', 'data-until': Math.round(until / 1000)});
+    function paintTime() {
+      for (const node of panel.dialog.querySelectorAll('[data-until]')) setText(node, leftText(node.dataset.until * 1000));
+    }
+    const step = (n, state, title, aside, ...kids) => el('li', {class: 'con-step', 'data-step': n, 'data-state': state, 'aria-current': state === 'now' ? 'step' : null},
+      el('div', {class: 'con-head'}, el('span', {class: 'con-mark', 'aria-hidden': 'true'}, state === 'done' ? '✓' : n),
+        el('h3', {tabindex: '-1'}, title, state === 'done' && el('span', {class: 'sr'}, t(' (끝남)', ' (done)'))), aside), kids);
+    const copyLine = (key, value, label) => el('span', {class: 'con-copy'}, el('code', {id: 'con-' + key}, value),
+      button('copy-' + key, panel.copied === key ? t('✓ 복사했습니다', '✓ Copied') : label, () => copy(key), {cls: 'small'}));
+
+    function addressStep(p) {
+      const title = t('ChatGPT에 주소 넣기', 'Add the address in ChatGPT');
+      if (p.err) return step(1, 'now', title, null, warn(p.err), actions(button('again', t('다시 시도', 'Try again'), accept, {cls: 'primary'})));
+      if (p.done || p.requests.length) return step(1, 'done', title);
+      return step(1, 'now', title, null, copyLine('address', address(), t('주소 복사', 'Copy address')),
+        el('p', null, t('ChatGPT의 플러그인 → 추가에서 사용자 지정 MCP 서버를 고르고 이름과 이 주소를 넣으세요. 인증은 OAuth입니다. ‘플러그인으로 생성’을 누르면 로그인 화면이 열립니다.',
+          'In ChatGPT, choose Plugins → Add → custom MCP server and enter the name and this address. Authentication is OAuth. “Create as a plugin” opens the sign-in page.')),
+        el('div', {class: 'con-connector'}, el('span', null, t('커넥터 이름', 'Connector name')), copyLine('name', CONNECTOR, t('이름 복사', 'Copy name'))),
+        el('p', {class: 'dev-small'}, t('이미 만들어 둔 커넥터가 있으면 ‘연결’만 누르세요.', 'If you already have this connector, just press “Connect”.')));
+    }
+    const facts = q => el('dl', {class: 'con-who'},
+      el('dt', null, t('요청한 앱', 'Requested by')), el('dd', null, q.app || '—', !q.verified && el('span', {class: 'dev-small'}, t(' 앱이 밝힌 이름', ' the name it gave'))),
+      el('dt', null, t('로그인 뒤 돌아갈 곳', 'Returns to')), el('dd', {class: 'con-to'}, q.to || '—'));
+    // The name stands on the button itself: it is what cannot be changed afterwards.
+    const decide = (p, q) => [button('deny-' + q.id, t('거절', 'Deny'), () => deny(q), {off: p.busy || resting()}),
+      button('allow-' + q.id, pick() ? t(pick() + (/[036]$/.test(pick()) ? '으로' : '로') + ' 허용', 'Allow as ' + pick()) : t('허용', 'Allow'), () => allow(q), {cls: 'primary', off: p.busy || resting() || !pick()})];
+    function allowStep(p) {
+      const title = t('이 기기에서 허용', 'Allow on this device'), several = p.requests.length > 1;
+      if (p.done) return step(2, 'done', title, null, el('p', null, t('‘' + p.done.label + '’ 연결을 허용했습니다.', 'Allowed the connection “' + p.done.label + '”.')));
+      if (p.err) return step(2, 'later', title);
+      if (!p.until) return p.starting ? step(2, 'later', title, null, el('p', null, t('요청을 받을 준비를 하는 중…', 'Getting ready for requests…')))
+        : step(2, 'now', title, null, el('p', null, t('지금은 새 연결을 받지 않습니다. 시간이 지났거나 다른 곳에서 허용했습니다.', 'No new connection is accepted now: the time ran out, or one was allowed elsewhere.')), actions(renew(p, 'primary')));
+      if (!p.free.length) return step(2, 'now', title, null, warn(t('빈 이름이 없습니다. ' + HOST_DOT + '에서 쓰지 않는 Dot을 ‘연결 해제’한 뒤 다시 시도하세요.', 'No name is free. Disconnect a Dot you no longer use in ' + HOST_DOT + ', then try again.')),
+        actions(renew(p, 'primary', t('다시 시도', 'Try again'))));
+      const name = () => el('div', {class: 'con-name'}, el('label', {for: 'con-label'}, t('연결 이름', 'Connection name')),
+        el('select', {id: 'con-label', 'data-key': 'label', on: {change: event => { p.pick = event.target.value; draw(); }}}, p.free.map(label => el('option', {value: label, selected: label === pick()}, label))));
+      return step(2, p.requests.length ? 'now' : 'later', title, time(p.until),
+        several && [warn(t('요청이 여러 건입니다. 로그인 화면과 번호가 같은 것만 허용하세요. 나머지는 거절됩니다.', 'There are several requests. Allow only the one with the number on your sign-in page. The others are denied.')), name(),
+          p.requests.map(q => el('section', {class: 'dev-card', 'aria-label': spell(q.code)}, number(q), facts(q), actions(decide(p, q))))],
+        p.requests.length === 1 && [number(p.requests[0]), el('p', null, t('로그인 화면의 번호와 같으면 아래에서 허용하세요.', 'If the sign-in page shows the same number, allow it below.')), facts(p.requests[0]), name()],
+        !p.requests.length && el('p', null, t('로그인 화면이 열리면 요청이 여기에 나타납니다.', 'When the sign-in page opens, the request appears here.')),
+        p.low && actions(renew(p)));
+    }
+    const renew = (p, cls, label = t('시간 다시 시작', 'Start again')) => button('renew', label, () => { p.note = null; accept(); }, {cls, off: p.starting || p.busy});
+    // done: only what the server tells is ever ticked, and only that has a ring. null: the owner does it in ChatGPT and nobody tells.
+    const todo = (done, ...kids) => el('li', {'data-done': !!done, 'data-own': done === null}, kids, done && el('span', {class: 'sr'}, t(' (끝남)', ' (done)')));
+    const copyText = (p, key, label) => p.done.texts?.[key] && el('div', {class: 'con-text'},
+      button('copy-' + key, p.copied === key ? t('✓ 복사했습니다', '✓ Copied') : label, () => copy(key), {cls: 'small'}),
+      p.byHand === key && el('pre', {id: 'con-' + key, tabindex: '0'}, p.done.texts[key]));
+    function finishStep(p) {
+      const title = t('마무리', 'Finish'), d = p.done;
+      if (!d) return step(3, 'later', title);
+      if (!d.connected && Date.now() - d.at > LATE) return step(3, 'now', title, null,
+        warn(t('ChatGPT 로그인이 끝나지 않았습니다. 이 창을 닫고 ‘새 연결’을 다시 누르세요.', 'The sign-in in ChatGPT did not finish. Close this window and press “New connection” again.')));
+      return step(3, d.subscribed ? 'done' : 'now', title, null, el('ul', {class: 'con-todos'},
+        todo(d.connected, d.connected ? t('ChatGPT 로그인이 끝났습니다.', 'Signed in to ChatGPT.') : t('ChatGPT 로그인이 저절로 끝나기를 기다리는 중…', 'Waiting for the sign-in in ChatGPT to finish by itself…')),
+        todo(null, t('‘Dot 공통 지침’을 ChatGPT에서 이 Dot의 지침 입력란에 붙여 넣으세요.', 'Paste the Shared Dot instructions into this Dot’s instructions field in ChatGPT.'),
+          copyText(p, 'shared', t('지침 복사', 'Copy instructions'))),
+        d.subscribed ? todo(true, t('구독을 마쳤습니다. 이제 ‘' + d.label + '’에 일을 맡길 수 있습니다.', 'Subscribed. You can give “' + d.label + '” work now.'))
+          : todo(false, t('구독 요청을 그 Dot과의 대화에 한 번 보내세요.', 'Send the subscription request once in that Dot’s chat.'),
+            copyText(p, 'subscribe', t('구독 요청 복사', 'Copy subscription request')))));
+    }
+    const close = (p, cls) => button('close', t('닫기', 'Close'), () => p.dialog.close(), {cls, off: resting()});
+    const connectView = p => [el('ol', {class: 'con-steps'}, addressStep(p), allowStep(p), finishStep(p)),
+      p.done ? close(p, 'primary') : p.requests.length === 1 && p.free.length && !p.err ? decide(p, p.requests[0]) : close(p)];
+
+    // ---------- ‘Browsers and phones’ ----------
+
+    async function letIn(q) {
+      const level = panel.access.get(q.id) || 'approve', name = q.name || t('이름 없는 브라우저', 'Unnamed browser');
+      const r = await act(t('허용하는 중…', 'Allowing…'), {action: 'approve', id: q.id, access: level},
+        t('‘' + name + '’ 브라우저를 ‘' + levelName(level) + '’ 권한으로 허용합니다.', 'Lets “' + name + '” in with ‘' + levelName(level) + '’ access.'));
+      if (r) {
+        take(r);
+        panel.note = {tone: 'ok', text: t('허용했습니다. 그 브라우저는 저절로 넘어갑니다.', 'Allowed. That browser goes on by itself.')};
+        draw();
+      } else if (r === false) ask();
+    }
+    async function remove(d) {
+      const p = panel;
+      if (p.busy || resting()) return;
+      if (!await app.ask({title: t('‘' + d.name + '’ 브라우저를 삭제할까요?', 'Remove “' + d.name + '”?'), danger: true, ok: t('삭제', 'Remove'),
+        text: d.self ? t('지금 쓰는 이 브라우저입니다. 곧바로 로그아웃되며, 다시 쓰려면 로그인한 뒤 번호를 확인받아야 합니다.', 'This is the browser you are using. It is signed out at once, and has to be let in again to be used.')
+          : t('그 브라우저는 곧바로 로그아웃되며, 다시 쓰려면 로그인한 뒤 번호를 확인받아야 합니다.', 'It is signed out at once, and has to be let in again to be used.')}) || panel !== p) return;
+      const r = await act(t('삭제하는 중…', 'Removing…'), {action: 'remove', id: d.id});
+      if (!r) return r === false && ask();
+      if (d.self) return app.leave(t('이 브라우저를 삭제하고 로그아웃했습니다.', 'This browser was removed and signed out.'));
+      take(r);
+      panel.note = {text: t('‘' + d.name + '’ 브라우저를 삭제했습니다.', 'Removed “' + d.name + '”.')};
+      draw();
+    }
+    function waitingCard(p, q, i) {
+      const chosen = p.access.get(q.id) || 'approve', off = p.busy || resting();
+      return el('section', {class: 'dev-card', 'aria-label': q.name + ' ' + spell(q.code)},
+        el('div', {class: 'dev-card-head'}, el('strong', null, q.name || t('이름 없는 브라우저', 'Unnamed browser')), time(q.expiresAt)),
+        number(q),
+        el('fieldset', {class: 'dev-levels'}, el('legend', null, t('이 브라우저가 할 수 있는 일', 'What this browser may do')),
+          LEVELS.map(([id, name, about]) => el('label', null, el('input', {type: 'radio', name: 'dev-access-' + i, value: id, checked: id === chosen, 'data-key': 'level-' + q.id + '-' + id,
+            on: {change: () => p.access.set(q.id, id)}}), el('span', null, el('b', null, name), el('small', null, about))))),
+        actions(button('deny-' + q.id, t('거절', 'Deny'), () => deny(q), {off}), button('allow-' + q.id, t('허용', 'Allow'), () => letIn(q), {cls: 'primary', off})));
+    }
+    function used(d) {
+      const at = d.lastUsed > 0 ? window.madangDate.stamp(d.lastUsed) : '';
+      return d.self ? t('지금 사용 중', 'In use now') : at ? t('마지막 사용 ' + at, 'Last used ' + at) : t('아직 쓰지 않음', 'Not used yet');
+    }
+    function devicesView(p) {
+      if (!p.devices) return [p.err ? [warn(p.err), actions(button('again', t('다시 시도', 'Try again'), () => { p.err = ''; draw(); ask(); }, {cls: 'primary'}))]
+        : el('p', {class: 'hint'}, t('브라우저를 불러오는 중…', 'Loading browsers…')), close(p)];
+      return [[
+        el('section', {class: 'dev-part', 'aria-labelledby': 'dev-waiting'},
+          el('h3', {id: 'dev-waiting', tabindex: '-1'}, p.requests.length ? t('허용을 기다리는 브라우저 ' + p.requests.length, 'Browsers waiting: ' + p.requests.length) : t('새 브라우저', 'New browser')),
+          p.requests.length ? [el('p', {class: 'dev-small'}, t('그 브라우저 화면의 번호와 같으면 허용하세요. 직접 요청하지 않았다면 거절하세요.', 'Allow it if that browser shows the same number. If you did not ask for it, deny it.')),
+            p.requests.map((q, i) => waitingCard(p, q, i))]
+            : el('p', {class: 'dev-small'}, t('기다리는 브라우저가 없습니다. 새 브라우저에서 이 콘솔을 열고 로그인하면 여기에 번호가 나타납니다.', 'No browser is waiting. Open this console in a new browser and sign in, and its number appears here.')),
+          // The address in fleet.js's window, which a camera can read. No other device reaches a loopback address.
+          !LOOPBACK && actions(button('address', t('콘솔 주소 QR로 보기', 'Show the console address as a QR code'), () => {
+            p.dialog.close();
+            requestAnimationFrame(() => $('mobile-open')?.click());
+          }))),
+        el('section', {class: 'dev-part', 'aria-labelledby': 'dev-list'},
+          el('h3', {id: 'dev-list', tabindex: '-1'}, t('등록한 브라우저 ' + p.devices.length, 'Registered browsers: ' + p.devices.length)),
+          el('ul', {class: 'dev-list'}, p.devices.map(d => el('li', null,
+            el('div', null, el('strong', null, d.name), d.self && el('span', {class: 'dev-self'}, t('이 기기', 'This device')),
+              el('span', {class: 'dev-small'}, levelName(d.access) + ' · ' + used(d))),
+            button('remove-' + d.id, t('삭제', 'Remove'), () => remove(d), {cls: 'quiet dev-remove', off: p.busy || resting(), says: t(d.name + ' 삭제', 'Remove ' + d.name)})))))],
+      close(p)];
+    }
+
+    // ---------- drawing ----------
+
+    // Only a change replaces what is there, never under a finger that is down, and the focus stays on the same control.
+    function draw() {
+      const p = panel;
+      if (!p) return;
+      if (held) { p.later = true; return; }
+      p.later = false;
+      const [body, buttons] = (p.kind === 'connect' ? connectView : devicesView)(p);
+      const main = el('div', null, body), foot = el('div', null, buttons), html = main.innerHTML + foot.innerHTML;
+      if (html !== p.html) {
+        const at = document.activeElement, inside = p.dialog.contains(at), key = inside ? at.dataset.key : '';
+        p.html = html;
+        p.body.replaceChildren(...main.childNodes);
+        p.buttons.replaceChildren(...foot.childNodes);
+        if (inside && !p.dialog.contains(document.activeElement)) {
+          focus(key);
+          if (!p.dialog.contains(document.activeElement)) (p.dialog.querySelector('[data-state="now"] h3') || p.dialog.querySelector('h2')).focus({preventScroll: true});
+        }
+      }
+      const note = p.busy ? {text: p.busy} : p.note;
+      say(p.line, note?.text || '', note?.tone);
+      paintTime();
+      // Not before the text is on the page: a press holds the drawing back for a moment.
+      if (p.mark) { window.getSelection().selectAllChildren($('con-' + p.mark)); p.mark = ''; }
+    }
+    for (const type of ['pointerdown', 'pointerup', 'pointercancel']) document.addEventListener(type, () => {
+      if (!panel) return;
+      if (type === 'pointerdown') { held = true; return; }
+      // The click follows the release.
+      setTimeout(() => {
+        held = false;
+        if (panel?.later) draw();
+      }, 50);
+    }, true);
+
+    // ---------- a request that waits, seen from anywhere in the console ----------
+
+    // From GET rooms, which the page asks for anyway, or from an open window.
+    function waiting(n) {
+      const next = app?.accepts() && Number.isSafeInteger(n) && n > 0 ? n : 0;
+      if (next === count) return;
+      const line = $('devices-waiting'), menu = $('nav-open'), what = t('허용을 기다리는 새 브라우저 ' + next + '개', next === 1 ? '1 new browser waits to be let in' : next + ' new browsers wait to be let in');
+      if (next > count && !panel) app.tell(what);
+      count = next;
+      if (line) {
+        line.hidden = !next;
+        setText(line.firstElementChild, what);
+      }
+      if (!menu) return;
+      if (next) { menu.dataset.waiting = next; menu.setAttribute('aria-label', t('콘솔 설정', 'Console settings') + ' · ' + what); }
+      else { delete menu.dataset.waiting; menu.removeAttribute('aria-label'); }
+    }
+    function bindApp(hooks) {
+      app = hooks;
+      $('devices-waiting')?.addEventListener('click', () => openPanel('devices'));
+    }
+
+    return {bind: bindApp, send, connect: () => openPanel('connect'), devices: () => openPanel('devices'), resume, waiting, count: () => count};
+  })();
+
+  window.madangTrust = Object.freeze({enter, exit, apply, text, active: () => s.on, invite: request, ...owner});
+})();

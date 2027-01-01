@@ -1,0 +1,116 @@
+// What is known of rooms: the list app.js hands over, the room on screen, and rooms opened, closed or deleted here since.
+function createRoomlist({ dom, words, read, pcs, now }) {
+  const { t, collator, toolName, projectRoomName } = dom;
+  const { roomNameOf } = words;
+  const { isId, isRef, tally, whenOf } = read;
+  const { hostOf, providerOf, isPC, projectName } = pcs;
+
+  let room = null, cut = false; // cut: the server's list ends at its limit
+  const known = new Map(); // job -> { hostId, projectId, roomName } learned from room snapshots and openings
+  const roomInfo = new Map(); // job -> { hostId, projectId, roomName, questions } from the latest room list
+  const openList = new Map(); // job -> every open room of that list, also those a lead made on the command line without a project
+  // Readable name of a PC target in the open room: its tool, with a short id tail only when two
+  // targets would read the same. Target ids stay the identity in every request; this is display only.
+  function targetName(target) {
+    if (!isPC(target)) return target?.id || '';
+    const base = t => providerOf(room?.hostId, t.providerId)?.name || toolName(t.providerId);
+    const name = base(target);
+    const twins = (room?.targets || []).filter(t => isPC(t) && t.id !== target.id && base(t) === name);
+    return twins.length ? name + ' (' + target.id.slice(-4) + ')' : name;
+  }
+  const nameOf = id => {
+    const target = room?.targets?.find(t => t.id === id);
+    return target ? targetName(target) : id;
+  };
+  // Named rooms of one project, by name; the main room (no name) is opened through POST project.
+  function namedRooms(hostId, projectId) {
+    return [...roomInfo.entries()]
+      .filter(([, r]) => r.hostId === hostId && r.projectId === projectId && r.roomName)
+      .map(([job, r]) => ({ key: job, job, name: r.roomName, questions: r.questions, cli: openList.get(job)?.cli }))
+      .sort((a, b) => collator.compare(a.name, b.name));
+  }
+  function defaultJob(hostId, projectId) {
+    for (const [job, r] of roomInfo) if (r.hostId === hostId && r.projectId === projectId && !r.roomName) return job;
+    return '';
+  }
+  function remember(job, hostId, projectId, roomName) {
+    if (typeof job !== 'string' || !job || !isId(hostId) || !isRef(projectId)) return;
+    known.set(job, { hostId, projectId, roomName: roomNameOf(roomName) });
+  }
+  // The room list of app.js, as it arrives.
+  function takeRooms(list, more) {
+    cut = more;
+    roomInfo.clear();
+    openList.clear();
+    for (const r of list) {
+      if (!r || typeof r.job !== 'string' || !r.job) continue;
+      const at = isId(r.hostId) && isRef(r.projectId);
+      if (!at) known.delete(r.job);
+      openList.set(r.job, {
+        cli: r.cli === true, hostId: at ? r.hostId : '', projectId: at ? r.projectId : '', roomName: at ? roomNameOf(r.roomName) : '',
+        busy: tally(r.busy), lastAt: whenOf(r.lastAt), led: r.led === true, leadQuestions: tally(r.leadQuestions)
+      });
+      if (!at) continue;
+      remember(r.job, r.hostId, r.projectId, r.roomName);
+      roomInfo.set(r.job, {
+        hostId: r.hostId, projectId: r.projectId, roomName: roomNameOf(r.roomName), questions: Array.isArray(r.questions) ? r.questions.length : 0
+      });
+    }
+  }
+  // The room on screen.
+  function takeRoom(snapshot) {
+    room = snapshot || null;
+    if (room) remember(room.job, room.hostId, room.projectId, room.roomName);
+  }
+  function roomClosed(job) { roomInfo.delete(job); }
+  function roomReopened(job, at, roomName) {
+    roomInfo.set(job, { hostId: at.host.id, projectId: at.project.id, roomName, questions: 0 });
+    remember(job, at.host.id, at.project.id, roomName);
+  }
+  function roomRenamed(job, at, roomName) {
+    const info = roomInfo.get(job);
+    if (info) info.roomName = roomName;
+    remember(job, at.host.id, at.project.id, roomName);
+  }
+  function roomErased(job) {
+    roomInfo.delete(job);
+    known.delete(job);
+  }
+  // Rooms of a closed or deleted project leave the page's own lists at once; app.js reloads its room list.
+  function forgetRoomsOf(hostId, projectId) {
+    for (const [job, k] of known) if (k.hostId === hostId && k.projectId === projectId) known.delete(job);
+    for (const [job, r] of roomInfo) if (r.hostId === hostId && r.projectId === projectId) roomInfo.delete(job);
+  }
+  function clearRoomList() {
+    room = null;
+    known.clear();
+    roomInfo.clear();
+    openList.clear();
+  }
+  // Raw IDs say nothing to a person: a project its PC no longer lists is named as that.
+  const placeName = at => projectName(at.hostId, at.projectId) || (now.state === 'ready' ? t('목록에 없는 프로젝트', 'Project no longer listed') : t('프로젝트 확인 중', 'Loading project'));
+  // A room in one line. One that belongs to no project has only its job for a name.
+  function roomLabel(job, withPC = true) {
+    const k = known.get(job);
+    if (!k) return job;
+    const h = hostOf(k.hostId);
+    return projectRoomName(placeName(k), k.roomName) + (withPC && h ? ' · ' + h.title : '');
+  }
+
+  function recentFor(hostId) {
+    const set = new Set();
+    for (const k of known.values()) if (k.hostId === hostId) set.add(k.projectId);
+    return set;
+  }
+  const canManage = () => !!now.ctx && now.ctx.canManageRooms();
+  // Asks app.js for a fresh open-room list. When that fails, the next poll brings it.
+  function refreshOpen(mine) {
+    try { mine?.refreshRooms()?.catch?.(() => {}); } catch { /* the next poll brings the list */ }
+  }
+
+  return {
+    get room() { return room; }, get cut() { return cut; }, roomInfo, openList, targetName, nameOf, namedRooms, defaultJob, remember, take: takeRooms, show: takeRoom,
+    roomClosed, roomReopened, roomRenamed, roomErased, forgetRoomsOf, clear: clearRoomList, label: roomLabel, placeName, recentFor,
+    canManage, refreshOpen
+  };
+}

@@ -1,0 +1,101 @@
+// madang console passkey helper.
+// window.madangLogin() signs in with a passkey.
+// window.madangRegister(password, csrf) adds a passkey to the signed-in owner;
+// the current master password and the session's CSRF token authorize it.
+// Both resolve once the server answers 2xx and reject with an Error whose
+// message is the server's error code (or the browser's WebAuthn error name)
+// and whose `status` is the HTTP status when there was one.
+(function () {
+  'use strict';
+  var base = '/console/api/auth/';
+
+  function toBytes(s) {
+    var b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4));
+    var out = new Uint8Array(b.length);
+    for (var i = 0; i < b.length; i++) out[i] = b.charCodeAt(i);
+    return out.buffer;
+  }
+  function toText(buf) {
+    if (!buf) return undefined;
+    var bytes = new Uint8Array(buf), s = '';
+    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function creds(list) {
+    return (list || []).map(function (c) { return { type: 'public-key', id: toBytes(c.id), transports: c.transports }; });
+  }
+
+  async function post(path, body, csrf) {
+    var headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+    if (csrf) headers['X-CSRF-Token'] = csrf;
+    var r = await window.madangDeviceFetch(base + path, {
+      method: 'POST', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store',
+      redirect: 'error', headers: headers, body: JSON.stringify(body || {}),
+    });
+    var data = null;
+    try { data = await r.json(); } catch (e) { /* empty body */ }
+    if (!r.ok) {
+      var err = new Error((data && typeof data.error === 'string' && data.error) || 'http_' + r.status);
+      err.status = r.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function encode(cred) {
+    var res = cred.response, out = {
+      id: cred.id, rawId: toText(cred.rawId), type: cred.type,
+      authenticatorAttachment: cred.authenticatorAttachment || undefined,
+      clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+      response: { clientDataJSON: toText(res.clientDataJSON) },
+    };
+    if (res.attestationObject) {
+      out.response.attestationObject = toText(res.attestationObject);
+      out.response.transports = res.getTransports ? res.getTransports() : [];
+    } else {
+      out.response.authenticatorData = toText(res.authenticatorData);
+      out.response.signature = toText(res.signature);
+      out.response.userHandle = toText(res.userHandle);
+    }
+    return out;
+  }
+
+  async function register(password, csrf) {
+    var start = await post('register/options', { password: password }, csrf);
+    password = '';
+    var o = start.options;
+    var publicKey = Object.assign({}, o, {
+      challenge: toBytes(o.challenge),
+      user: Object.assign({}, o.user, { id: toBytes(o.user.id) }),
+      excludeCredentials: creds(o.excludeCredentials),
+    });
+    var cred = await navigator.credentials.create({ publicKey: publicKey });
+    if (!cred) throw new Error('cancelled');
+    await post('register/verify', { flow: start.flow, response: encode(cred) }, csrf);
+  }
+
+  async function login(ref, csrf) {
+    // An approval names its request; any other confirmation is for the digest of the change it lets through.
+    var prefix = !ref ? 'login/' : ref.job ? 'approval/' : 'confirm/';
+    var start = await post(prefix + 'options', ref, csrf);
+    var o = start.options;
+    var publicKey = Object.assign({}, o, { challenge: toBytes(o.challenge), allowCredentials: creds(o.allowCredentials) });
+    var cred = await navigator.credentials.get({ publicKey: publicKey });
+    if (!cred) throw new Error('cancelled');
+    await post(prefix + 'verify', { flow: start.flow, response: encode(cred) }, csrf);
+  }
+
+  function guard(run) {
+    if (!window.PublicKeyCredential || !navigator.credentials) return Promise.reject(new Error('webauthn_unavailable'));
+    return run().catch(function (e) {
+      throw e instanceof Error && e.name !== 'Error' ? new Error(e.name) : e;
+    });
+  }
+
+  window.madangConfirm = function (ref, csrf) { return guard(function () { return login(ref, csrf); }); };
+  window.madangPasskeys = !!(window.PublicKeyCredential && navigator.credentials);
+  window.madangLogin = function () { return guard(login); };
+  window.madangRegister = function (password, csrf) {
+    return guard(function () { return register(String(password), String(csrf || '')); });
+  };
+})();

@@ -1,0 +1,404 @@
+// 마당 콘솔 — what the agents of the room's PC may do, and one-time approvals. app.js calls window.madangPermissions(room, {csrf, refresh, tell}),
+// with room null while none is shown. Nothing is set here: a PC's permission is set at that PC, for all its projects and rooms.
+function startPermissions() {
+  const { $, EN, t, aboutRoom, serverText, hourTime, dayTime, phone, create, setText, button, sync, whenBack } = createPage();
+
+  // Safest first: the name of each, and what the agents may do. The list of PCs and Console settings read them here too.
+  const PERMISSIONS = new Map([
+    ['read', [t('읽기 전용', 'Read only'),
+      t('PC 에이전트는 읽기만 합니다. 파일 첨부와 폴더 만들기는 직접 할 수 있습니다.', 'PC agents only read. You can still attach files and make folders yourself.')]],
+    ['ask-read', [t('시작 전 승인', 'Ask before starting'),
+      t('PC 에이전트는 일을 시작할 때와 파일을 고칠 때마다 승인을 받습니다.', 'PC agents need your approval for each task they start and each edit.')]],
+    ['ask-write', [t('수정 전 승인', 'Ask before editing'),
+      t('PC 에이전트는 바로 읽고, 파일을 고칠 때마다 승인을 받습니다.', 'PC agents read right away and need your approval for each edit.')]],
+    ['develop', [t('중요 작업만 승인', 'Approve key actions only'),
+      t('PC 에이전트는 파일을 바로 고치고, 삭제·git push·배포에만 승인을 받습니다.', 'PC agents edit right away and need your approval only to delete, git push or deploy.')]],
+    ['full', [t('마당 확인 · 승인 없이 실행', 'Madang-checked · runs without approval'),
+      t('PC 에이전트의 수정·삭제·git push·배포를 마당이 확인한 뒤 승인 없이 실행합니다.', 'Madang checks each edit, delete, git push and deploy of the PC agents, then runs it without your approval.')]],
+    ['agent', [t('에이전트 기본 권한', 'Agent default permissions'),
+      t('PC 에이전트가 각 도구의 규칙대로 직접 실행하고, 도구가 묻는 동작만 승인을 받습니다.', 'PC agents act directly by the rules of their own tool and need your approval only where it asks.')]],
+    ['access', [t('전체 액세스', 'Full access'),
+      t('PC 에이전트가 PC 사용자 계정으로 할 수 있는 모든 일을 프로젝트 밖까지 승인 없이 합니다.', 'PC agents do anything the PC’s user account can, outside the project too, without approval.')]]
+  ]);
+  // With these two the agent's own tool runs, which takes a device that may approve.
+  const DIRECT = new Set(['agent', 'access']);
+  // barred: why this device gives the agents of such a PC no task, or ''. device: what this device adds to the permission.
+  const barred = value => window.madangAccess === 'work' && DIRECT.has(value)
+    ? t('이 기기로는 PC 에이전트에게 맡길 수 없습니다. ‘작업 지시와 승인’ 기기를 쓰세요.', 'This device cannot give tasks to the PC’s agents. Use one with ‘Assign and approve’.') : '';
+  window.madangPermission = Object.freeze({
+    name: value => PERMISSIONS.get(value)?.[0] || '', meaning: value => PERMISSIONS.get(value)?.[1] || '', barred,
+    device: value => window.madangAccess === 'read' ? t('이 기기에서 맡긴 일은 읽기만 합니다.', 'Tasks from this device only read.') : barred(value)
+  });
+
+  const KINDS = new Map([
+    ['read', t('작업 시작', 'Start work')], ['edit', t('파일 수정', 'Edit files')], ['push', 'Git push'],
+    ['delete', t('파일 삭제', 'Delete files')], ['deploy', t('배포', 'Deploy')],
+    // Asked in the middle of a task, one action at a time: by Codex or Antigravity CLI, or for Pi by Madang's extension.
+    ['tool', t('실행기 요청', 'Runner request')]
+  ]);
+  // [label, tone]. Approval is permission, not completion: "consumed" only means the
+  // one-time approval was used; the work's own result is reported in the room history.
+  const STATES = new Map([
+    ['pending', [t('승인 대기', 'Awaiting approval'), 'wait']],
+    ['approved', [t('승인함 · 아직 실행 전', 'Approved · not run yet'), 'wait']],
+    ['consumed', [t('승인 사용됨 · 결과는 방 기록에', 'Used · result in the room history'), 'ok']],
+    ['denied', [t('거부함 · 실행 안 됨', 'Denied · not run'), 'off']],
+    ['expired', [t('만료 · 실행 안 됨', 'Expired · not run'), 'off']],
+    ['cancelled', [t('취소됨 · 실행 안 됨', 'Cancelled · not run'), 'off']]
+  ]);
+  const HISTORY_LIMIT = 20;
+  function toggle(node, name, on) {
+    if (node.classList.contains(name) !== on) node.classList.toggle(name, on);
+  }
+  // expiresAt may arrive as epoch milliseconds, epoch seconds or an ISO string.
+  function when(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value < 1e12 ? value * 1000 : value;
+    if (typeof value === 'string' && value) {
+      if (/^\d+$/.test(value)) return when(Number(value));
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return NaN;
+  }
+  function left(ms) {
+    const total = Math.max(0, Math.ceil(ms / 1000));
+    const m = Math.floor(total / 60), s = total % 60;
+    if (EN) return m ? m + ':' + String(s).padStart(2, '0') + ' left' : s + 's left';
+    return m ? m + '분 ' + String(s).padStart(2, '0') + '초 남음' : s + '초 남음';
+  }
+  function shortDigest(digest) {
+    const head = digest.replace(/^sha256[:-]/i, '').slice(0, 16);
+    return head.replace(/(.{4})(?=.)/g, '$1 ');
+  }
+
+  function readApprovals(value) {
+    if (!Array.isArray(value)) return [];
+    const seen = new Set();
+    return value.filter(a => a && typeof a.id === 'string' && a.id && typeof a.digest === 'string' &&
+      a.digest && typeof a.kind === 'string' && typeof a.state === 'string').map(a => ({
+      key: a.id + '\u0000' + a.digest, id: a.id, digest: a.digest, kind: a.kind, state: a.state,
+      summary: typeof a.summary === 'string' ? a.summary : '',
+      target: typeof a.target === 'string' ? a.target : '',
+      expires: when(a.expiresAt)
+    })).filter(a => !seen.has(a.key) && seen.add(a.key));
+  }
+
+  let ctx = null, job = '', hostId = '', permission = null, approvals = [], ui = null, ticker = 0;
+  // alone: a room made on the command line that belongs to no project.
+  let alone = false;
+  const deciding = new Set(), lapsed = new Set(), current = new Map();
+
+  async function post(path, payload) {
+    try {
+      const response = await window.madangDeviceFetch('/console/api/' + path, {
+        method: 'POST', mode: 'same-origin', credentials: 'same-origin',
+        cache: 'no-store', redirect: 'error',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-Token': ctx?.csrf || '' },
+        body: JSON.stringify(payload)
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        const error = new Error(typeof data?.error === 'string' && data.error
+          ? data.error : t('요청을 처리하지 못했습니다. (', 'The request could not be processed. (') + response.status + ')');
+        error.status = response.status;
+        throw error;
+      }
+      return await response.json().catch(() => null);
+    } catch (err) {
+      if (typeof err?.status === 'number') throw err;
+      const error = new Error('');
+      error.status = 0;
+      throw error;
+    }
+  }
+  // Where something is sent from. Its answer may find another room on screen and then names its own.
+  const here = () => ({ job, name: window.madangFleet?.label?.(job) || job, csrf: ctx.csrf });
+  const about = (text, at) => at && at.job !== job ? aboutRoom(at.name, text) : text;
+  // An answer to a session that has ended is not said.
+  const tell = (text, at) => { if (!at || at.csrf === ctx?.csrf) ctx?.tell?.(about(text, at)); };
+  // The refresh starts by saying that it checks for messages; what has just happened is said after that, and stays.
+  const reload = (said, at) => {
+    try { ctx?.refresh?.(); } catch { /* app.js reports its own errors */ }
+    if (said) tell(said, at);
+  };
+
+  // ---------- build ----------
+
+  function pane(id, titleId, label) {
+    const section = create('section', 'pane-permissions'), title = create('h2', 'perm-title', label);
+    section.id = id;
+    title.id = titleId;
+    section.setAttribute('aria-labelledby', titleId);
+    section.tabIndex = -1;
+    section.hidden = true;
+    section.append(title);
+    return [section, title];
+  }
+  function build() {
+    // What waits for the owner is a section of its own: it comes first while there is some, and the panel below never moves.
+    const [waiting, waitingTitle] = pane('approvals', 'approvals-title', t('승인 대기', 'Waiting for approval'));
+    waiting.classList.add('pane-approvals');
+    const badge = create('span', 'perm-badge'), pending = create('div', 'perm-pending');
+    pending.setAttribute('aria-live', 'polite');
+    waitingTitle.append(badge);
+    waiting.append(pending);
+
+    const [section] = pane('permissions', 'perm-title', t('권한과 승인', 'Permissions and approvals'));
+    const pc = create('div', 'perm-pc'), now = create('p', 'perm-now'), name = create('strong', 'perm-name');
+    const meaning = create('p', 'perm-meaning'), device = create('p', 'perm-device'), where = create('p', 'perm-where');
+    now.append(create('span', 'perm-label', t('PC 권한', 'PC permission')), ' ', name);
+    const owner = create('span'), place = create(phone() ? 'span' : 'a', '', window.madangPlaces.permissions.text);
+    if (!phone()) {
+      place.href = 'madang://settings/policy';
+      place.title = t('이 브라우저가 실행 중인 PC의 설정을 엽니다.', 'Opens the settings of the PC this browser runs on.');
+    }
+    where.append(owner, place, t('에서 바꿉니다.', '.'));
+    pc.append(now, meaning, device, where);
+    const join = create('div', 'perm-join'), connect = button('small perm-join-open', t('프로젝트에 연결…', 'Connect to a project…'), () => window.madangFleet.connectRoom(job, connect));
+    connect.setAttribute('aria-haspopup', 'dialog');
+    join.append(create('p', '', t('프로젝트에 연결하면 그 PC의 에이전트도 이 방에서 부를 수 있습니다.', 'Connect this room to a project to call the agents of its PC here too.')), connect);
+    // Past approvals fold here; those that wait stand above, always visible.
+    const log = create('details', 'perm-history'), logTitle = create('summary'), logCount = create('span', 'perm-log-count'), list = create('ol', 'perm-log');
+    logTitle.append(create('span', '', t('승인 기록', 'Approval history')), logCount);
+    log.append(logTitle, list);
+    const box = create('div', 'perm-box');
+    box.append(pc, join, create('p', 'perm-dot', t('Dot의 PC 권한은 일손에서 정합니다.', 'What a Dot may do on the PC is set in Ilson.')), log);
+    section.append(box);
+    return { waiting, badge, pending, section, pc, name, meaning, device, where, owner, join, connect, log, logCount, list };
+  }
+
+  function mount() {
+    if (ui?.section.isConnected) return;
+    ui ||= build();
+    $('questions').closest('section').before(ui.waiting);
+    $('compose').after(ui.section);
+  }
+
+  // ---------- pending approvals ----------
+
+  function makeCard() {
+    const card = create('article', 'perm-card');
+    const head = create('header');
+    const kind = create('span', 'perm-kind');
+    kind.id = 'perm-kind-' + Math.random().toString(36).slice(2);
+    card.setAttribute('aria-labelledby', kind.id);
+    // The per-second countdown stays out of the live region; the fixed expiry time below is read instead.
+    const timer = create('span', 'perm-timer');
+    timer.setAttribute('aria-hidden', 'true');
+    // Only on runner requests: says the request came mid-task and covers this one action.
+    const tag = create('span', 'perm-card-tag', t('작업 중 요청 · 이 동작 하나만', 'Mid-task · this action only'));
+    tag.hidden = true;
+    head.append(kind, tag, timer);
+
+    const summary = create('p', 'perm-summary');
+    const facts = create('dl', 'perm-facts');
+    const target = create('code'), digest = create('code'), until = create('span');
+    for (const [label, value] of [[t('대상', 'Target'), target], [t('확인 코드', 'Check code'), digest], [t('만료', 'Expires'), until]]) {
+      const dd = create('dd');
+      dd.append(value);
+      facts.append(create('dt', '', label), dd);
+    }
+    const note = create('p', 'perm-fine');
+    const actions = create('div', 'perm-actions');
+    const deny = button('quiet', t('거부', 'Deny'), () => decide(card.dataset.key, 'deny'));
+    const approve = button('primary', t('한 번 승인', 'Approve once'), () => decide(card.dataset.key, 'approve'));
+    deny.setAttribute('aria-describedby', kind.id);
+    approve.setAttribute('aria-describedby', kind.id);
+    actions.append(deny, approve);
+    card.append(head, summary, facts, note, actions);
+    card.parts = { kind, tag, timer, summary, target, digest, until, note, deny, approve };
+    return card;
+  }
+
+  function updateCard(card, item) {
+    const p = card.parts;
+    setText(p.kind, KINDS.get(item.kind) || item.kind);
+    setText(p.summary, item.summary || t('설명 없음. 대상과 확인 코드를 PC 기록과 대조하세요.', 'No description. Compare the target and check code with the PC record.'));
+    setText(p.target, item.target || '—');
+    setText(p.digest, shortDigest(item.digest));
+    if (p.digest.title !== item.digest) p.digest.title = item.digest;
+    const tool = item.kind === 'tool';
+    p.tag.hidden = !tool;
+    setText(p.note, item.kind === 'read'
+      ? t('승인하면 작업이 시작됩니다. 파일 수정은 따로 승인합니다.', 'Approving starts this task. File edits need their own approval.')
+      : tool
+        ? t('실행기가 이 동작에 대한 승인을 요청했습니다. 명령 인자와 파일 내용을 확인하세요. 이번 승인에는 다른 요청이 포함되지 않습니다.',
+          'The runner requested permission for this action. Check its arguments and file content. Approval covers only this request.')
+        : t('이 작업에 한 번만 쓰입니다. 결과는 방 기록에 옵니다.', 'Used once for this action. The result arrives in the room history.'));
+    setText(p.approve, tool ? t('이 요청만 승인', 'Approve this request') : t('한 번 승인', 'Approve once'));
+    if (card.dataset.kind !== item.kind) card.dataset.kind = item.kind;
+    setText(p.until, Number.isFinite(item.expires) ? t(hourTime.format(item.expires) + '까지', 'until ' + hourTime.format(item.expires)) : t('알 수 없음', 'Unknown'));
+    paintTimer(card, item);
+  }
+
+  function paintTimer(card, item) {
+    const p = card.parts;
+    const remain = Number.isFinite(item.expires) ? item.expires - Date.now() : Infinity;
+    const gone = remain <= 0;
+    const busy = deciding.has(item.key);
+    setText(p.timer, gone ? t('만료됨', 'Expired') : busy ? t('처리 중…', 'Working…') : Number.isFinite(remain) ? left(remain) : '');
+    toggle(card, 'is-urgent', !gone && remain <= 60000);
+    toggle(card, 'is-gone', gone);
+    for (const b of [p.approve, p.deny]) {
+      const off = gone || busy || !!(window.madangAccess && window.madangAccess !== 'approve');
+      if (b.disabled !== off) b.disabled = off;
+    }
+    p.approve.setAttribute('aria-busy', String(busy));
+    if (gone && !lapsed.has(item.key)) {
+      lapsed.add(item.key);
+      setTimeout(reload, 600);
+    }
+  }
+
+  function tick() {
+    if (!ui) return;
+    for (const card of ui.pending.children) {
+      const item = current.get(card.dataset.key);
+      if (item) paintTimer(card, item);
+    }
+  }
+  function runTicker(on) {
+    if (on && !ticker) ticker = setInterval(tick, 1000);
+    if (!on && ticker) { clearInterval(ticker); ticker = 0; }
+  }
+
+  async function decide(key, decision) {
+    const item = current.get(key);
+    if (!item || deciding.has(key) || !ctx?.csrf) return;
+    if (Number.isFinite(item.expires) && item.expires <= Date.now()) {
+      tell(t('승인 요청이 만료됐습니다. 필요하면 다시 요청이 옵니다.', 'The approval request expired. The worker asks again if needed.'));
+      return;
+    }
+    const back = whenBack();
+    deciding.add(key);
+    render();
+    const at = here(), ref = {job, id:item.id, digest:item.digest};
+    let said = '';
+    try {
+      try {
+        await post('approval', {...ref, decision});
+      } catch (e) {
+        if (decision !== 'approve' || e.message !== 'passkey_required') throw e;
+        // The browser does not say what its question is about.
+        if (job !== at.job) tell(t('승인하려면 패스키로 확인하세요.', 'Confirm with a passkey to approve.'), at);
+        try {
+          await window.madangConfirm(ref, at.csrf);
+        } catch {
+          throw new Error(t('패스키 확인을 완료하지 못해 승인하지 않았습니다. 등록된 패스키로 다시 시도하세요.', 'Passkey confirmation did not finish, so nothing was approved. Try again with a registered passkey.'));
+        }
+        // The passkey stood for this one request, whichever room is on screen now.
+        if (at.csrf !== ctx?.csrf) return;
+        await post('approval', {...ref, decision});
+      }
+      said = decision === 'approve'
+        ? t('승인했습니다. 결과는 방 기록에 옵니다.', 'Approved. The result arrives in the room history.')
+        : t('거부했습니다. 실행되지 않습니다.', 'Denied. It will not run.');
+    } catch (err) {
+      said = err.status === 0
+        ? t('연결이 끊겼습니다. 처리됐는지 승인 기록에서 확인하세요.', 'The connection dropped. Check the approval history to see whether it went through.')
+        : serverText(err.message);
+    } finally {
+      deciding.delete(key);
+      render();
+      back();
+      reload(said, at);
+    }
+  }
+
+  // ---------- history ----------
+
+  function makeEntry() {
+    const li = create('li');
+    const head = create('div', 'perm-log-head');
+    const kind = create('span', 'perm-kind');
+    const state = create('span', 'perm-state');
+    head.append(kind, state);
+    const summary = create('p', 'perm-log-summary');
+    const meta = create('p', 'perm-log-meta');
+    const target = create('code'), time = create('span');
+    meta.append(target, time);
+    li.append(head, summary, meta);
+    li.parts = { kind, state, summary, target, time };
+    return li;
+  }
+  function updateEntry(li, item) {
+    const p = li.parts;
+    const [label, tone] = STATES.get(item.state) || [item.state, 'off'];
+    setText(p.kind, KINDS.get(item.kind) || item.kind);
+    if (li.dataset.kind !== item.kind) li.dataset.kind = item.kind;
+    setText(p.state, label);
+    if (p.state.dataset.tone !== tone) p.state.dataset.tone = tone;
+    setText(p.summary, item.summary);
+    p.summary.hidden = !item.summary;
+    setText(p.target, item.target);
+    p.target.hidden = !item.target;
+    setText(p.time, Number.isFinite(item.expires) ? t('요청 기한 ', 'Request deadline ') + dayTime.format(item.expires) : '');
+  }
+
+  // ---------- render ----------
+
+  function render() {
+    if (!ui) return;
+    const held = window.madangPermission, name = held.name(permission), device = held.device(permission);
+    const now = Date.now();
+    const open = approvals.filter(a => a.state === 'pending')
+      .sort((a, b) => (a.expires || Infinity) - (b.expires || Infinity));
+    const past = approvals.filter(a => a.state !== 'pending').slice(0, HISTORY_LIMIT);
+    current.clear();
+    for (const a of open) current.set(a.key, a);
+    for (const key of lapsed) if (!current.has(key)) lapsed.delete(key);
+
+    sync(ui.pending, open, makeCard, updateCard);
+    ui.waiting.hidden = !open.length;
+    const live = open.filter(a => !(a.expires <= now)).length;
+    ui.badge.hidden = !live;
+    setText(ui.badge, String(live));
+    runTicker(open.length > 0);
+
+    ui.section.hidden = !job;
+    ui.pc.hidden = !name;
+    setText(ui.name, name);
+    setText(ui.meaning, held.meaning(permission));
+    setText(ui.device, device);
+    ui.device.hidden = !device;
+    const pc = window.madangFleet?.hostName(hostId);
+    setText(ui.owner, pc ? t(pc + '의 모든 프로젝트와 방에 적용됩니다. 그 PC의 ', 'For all projects and rooms on ' + pc + '. Changed on that PC, in ')
+      : t('그 PC의 ', 'Changed on that PC, in '));
+    ui.join.hidden = !alone;
+    ui.connect.hidden = !!window.madangAccess && window.madangAccess !== 'approve';
+    ui.log.hidden = !past.length;
+    setText(ui.logCount, String(past.length));
+    sync(ui.list, past, makeEntry, updateEntry);
+  }
+
+  window.madangPermissions = (room, options) => {
+    ctx = options;
+    if (room?.job !== job) {
+      deciding.clear();
+      lapsed.clear();
+      if (ui) ui.log.open = false;
+    }
+    job = room?.job || '';
+    hostId = room?.hostId || '';
+    alone = room?.cli === true && !room.projectId;
+    permission = room?.permission || null;
+    approvals = readApprovals(room?.approvals);
+    if (job) mount();
+    render();
+  };
+  // The list of PCs came, and with it the name of this one.
+  window.madangPermissions.paint = render;
+  // Console settings, the inbox and a waiting task: brings what waits for approval into view, else the PC's permission. False when no room is open.
+  window.madangPermissions.focus = () => {
+    if (!job) return false;
+    const card = ui.pending.querySelector('.perm-card button:not([disabled])');
+    const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    (card ? ui.waiting : ui.section).scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
+    (card || ui.section).focus({ preventScroll: true });
+    return true;
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) tick();
+  });
+}

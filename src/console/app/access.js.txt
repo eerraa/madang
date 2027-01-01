@@ -1,0 +1,187 @@
+// What the session lets this browser do, the badge that says so and its explanation. Nobody else keeps an access level.
+function createAccess({ dom, words, trust }) {
+  const { $, t, localize, create, setText } = dom;
+  const { place, SECURITY_WHERE } = words;
+
+  const ACCESS = ['view', 'read', 'work', 'approve'];
+  const ACCESS_NAME = new Map(localize([
+    ['view', '기록만 보기', 'View only'], ['read', '질문·분석', 'Ask and analyze'],
+    ['work', '작업 지시', 'Assign tasks'], ['approve', '작업 지시와 승인', 'Assign and approve']
+  ]));
+  // trustOn: this browser is registered, and the session says what it may do. access: '' where the server registers none.
+  let trustOn = false, access = '';
+  // sessionOpen: a signed-in session has been loaded. accessKnown: the server reported one of the four levels.
+  let sessionOpen = false, accessKnown = false;
+  const registered = () => trustOn;
+  const viewOnly = () => trustOn && access === 'view';
+  const approver = () => !trustOn || access === 'approve';
+  // Gives Dot workers work, asks for their state and ends them. From ‘Ask and analyze’ the server takes none of it.
+  const directsDots = () => !trustOn || access === 'work' || access === 'approve';
+  // Only a registered device that may approve hands a Dot more than reading.
+  const givesMore = () => trustOn && access === 'approve';
+  const dotReads = () => givesMore() ? '' : t('이 기기에서 맡긴 Dot 작업은 읽기만 합니다. ‘' + ACCESS_NAME.get('approve') + '’ 기기에서 보내면 수정이나 실행도 맡길 수 있습니다.',
+    'Dot tasks from this device only read. A device with ‘' + ACCESS_NAME.get('approve') + '’ can also hand out edits and commands.');
+
+  // What the session just loaded lets this browser do.
+  function takeAccess(session) {
+    trustOn = 'access' in session;
+    accessKnown = !trustOn || ACCESS.includes(session.access);
+    // An unknown access level gets the least: viewing.
+    access = trustOn ? (accessKnown ? session.access : 'view') : '';
+    window.madangAccess = access;
+    trust?.apply(access);
+    sessionOpen = true;
+    paintAccess();
+  }
+
+  const DEVICES_WHERE = place('devices', '콘솔 설정 → 브라우저와 휴대폰', 'Console settings → Browsers and phones');
+  const accessWhere = () => t('권한을 바꾸려면 서버를 만든 PC의 ‘' + SECURITY_WHERE + '’나 ‘' + ACCESS_NAME.get('approve') + '’ 기기의 ‘' + DEVICES_WHERE + '’에서 이 브라우저를 삭제한 뒤, 여기서 다시 로그인해 새 권한으로 허용받으세요.',
+    'To change it, remove this browser in ‘' + SECURITY_WHERE + '’ on the PC that created the server, or in ‘' + DEVICES_WHERE + '’ on a device with ‘' + ACCESS_NAME.get('approve') + '’. Then sign in here again and have it allowed with the new access.');
+
+  // The four abilities shown as separate chips, and which ones each server level includes.
+  // view = read; read = read + analyze; work = read + analyze + write; approve = all four.
+  const CAPABILITIES = [
+    ['read', t('읽기', 'Read'), t('기록과 결과를 봅니다.', 'View history and results.')],
+    ['analyze', t('분석', 'Analyze'), t('질문하고 분석을 맡깁니다. 아무것도 바꾸지 않습니다.', 'Ask and analyze without changing anything.')],
+    ['write', t('쓰기', 'Write'), t('PC 권한 안에서 변경을 요청합니다.', 'Request changes within the PC’s permission.')],
+    ['approve', t('승인', 'Approve'), t('대기 중인 작업을 직접 승인합니다.', 'Approve pending tasks.')]
+  ];
+  const LEVEL_CAPABILITIES = new Map([
+    ['view', ['read']], ['read', ['read', 'analyze']],
+    ['work', ['read', 'analyze', 'write']], ['approve', ['read', 'analyze', 'write', 'approve']]
+  ]);
+
+  // One noninteractive chip per ability. Allowed: solid green outline; unavailable: dashed red outline,
+  // with the state also spoken (", allowed" / ", unavailable") so color is never the only cue.
+  // A device that may do everything has nothing to tell apart: one chip says so.
+  function paintCapabilities(level, allowed) {
+    if (allowed.length === CAPABILITIES.length) {
+      const all = create('span', 'access-cap');
+      all.dataset.allowed = 'true';
+      // Where the name does not fit (app.css), the last ability stands for all four. The label of the badge keeps the name.
+      all.append(create('span', 'access-full', ACCESS_NAME.get('approve')), create('span', 'access-short', CAPABILITIES.at(-1)[1]));
+      level.replaceChildren(all);
+      return;
+    }
+    let chips = level.querySelectorAll('.access-cap');
+    if (chips.length !== CAPABILITIES.length) {
+      chips = CAPABILITIES.map(([id]) => {
+        const chip = create('span'), name = create('span'), state = create('span');
+        chip.className = 'access-cap';
+        chip.dataset.capability = id;
+        name.className = 'access-cap-name';
+        state.className = 'sr';
+        chip.append(name, state);
+        return chip;
+      });
+      level.replaceChildren(...chips);
+    }
+    CAPABILITIES.forEach(([id, name, about], index) => {
+      const chip = chips[index], yes = allowed.includes(id);
+      chip.dataset.allowed = String(yes);
+      setText(chip.firstChild, name);
+      setText(chip.lastChild, yes ? t(', 허용', ', allowed') : t(', 사용 불가', ', unavailable'));
+      chip.title = name + ' — ' + (yes ? t('허용. ', 'Allowed. ') : t('사용 불가. ', 'Unavailable. ')) + about;
+    });
+  }
+
+  // The badge is a status label and a button that explains it (#access-info). Granted: one chip for all, or a chip per ability, green when the level the
+  // server reports includes it, red when it does not. One red capsule: a level this page cannot read. A server that registers
+  // no browsers has nothing to report, and shows no badge. Unregistered browsers never reach this bar (trust.js).
+  // Only the label changes here; what the page allows still follows `access` and the server.
+  function paintAccess() {
+    window.madangHistory?.sync();
+    const badge = $('access-badge');
+    badge.hidden = !sessionOpen || !trustOn;
+    badge.dataset.access = access;
+    let who = badge.querySelector('.access-who'), level = badge.querySelector('.access-level');
+    if (!who || !level) {
+      who = create('span');
+      who.className = 'access-who';
+      level = create('span');
+      level.className = 'access-level';
+      badge.replaceChildren(who, level);
+    }
+    setText(who, t('이 기기', 'This device'));
+    if (!sessionOpen || !trustOn) {
+      delete badge.dataset.state;
+      setText(level, '');
+      badge.title = '';
+      badge.removeAttribute('aria-label');
+      for (const a of ['role', 'aria-haspopup', 'aria-controls', 'tabindex']) badge.removeAttribute(a);
+      return;
+    }
+    let state, shown, title, label;
+    if (!accessKnown) {
+      state = 'unknown';
+      shown = t('권한 확인 불가', 'Access unknown');
+      title = t('서버가 알려 준 권한을 이 페이지가 알아보지 못했습니다. 화면은 가장 낮은 단계(' + ACCESS_NAME.get('view') +
+        ')에 맞춰 표시하며, 실제 허용 여부는 서버가 판단합니다. ',
+        'This page could not read the access the server reported. The page shows the lowest level (' + ACCESS_NAME.get('view') +
+        ') and the server decides what is actually allowed. ') + accessWhere();
+      label = t('이 기기 권한: 확인 불가', 'This device’s access: unknown');
+    } else {
+      state = 'granted';
+      const name = ACCESS_NAME.get(access), allowed = LEVEL_CAPABILITIES.get(access);
+      const names = (yes) => CAPABILITIES.filter(([id]) => allowed.includes(id) === yes).map(([, n]) => n).join(', ');
+      const missing = names(false);
+      title = t('이 기기 권한: ' + name + '.', 'This device’s access: ' + name + '.') +
+        (missing ? t(' 초록 실선은 허용, 빨간 점선은 사용 불가입니다.', ' Solid green: allowed; dashed red: unavailable.') : '');
+      label = t('이 기기 권한: ', 'This device’s access: ') + name + '. ' + t('허용: ', 'Allowed: ') + names(true) + '.' +
+        (missing ? ' ' + t('사용 불가: ', 'Unavailable: ') + missing + '.' : '');
+    }
+    badge.dataset.state = state;
+    if (state === 'granted') paintCapabilities(level, LEVEL_CAPABILITIES.get(access));
+    else setText(level, shown);
+    badge.title = title + t(' 눌러서 자세히 보기.', ' Press for details.');
+    badge.setAttribute('aria-label', label);
+    // A button that explains the level and where it is changed; the chips inside stay plain labels.
+    badge.setAttribute('role', 'button');
+    badge.setAttribute('aria-haspopup', 'dialog');
+    badge.setAttribute('aria-controls', 'access-info');
+    badge.tabIndex = 0;
+  }
+
+  // The device access explanation (index.html #access-info): the level, each ability, and where it is changed.
+  const accessInfo = $('access-info');
+  function openAccessInfo() {
+    if (!accessInfo || !sessionOpen || !trustOn || accessInfo.open) return;
+    const allowed = accessKnown ? LEVEL_CAPABILITIES.get(access) : ['read'];
+    setText($('access-info-level'), accessKnown ? ACCESS_NAME.get(access) : t('권한 확인 불가 · 가장 낮은 단계로 표시', 'Access unknown · shown at the lowest level'));
+    $('access-info-caps').replaceChildren(...CAPABILITIES.map(([id, name, about]) => {
+      const li = create('li'), head = create('strong'), what = create('span');
+      const yes = allowed.includes(id);
+      li.dataset.allowed = String(yes);
+      head.textContent = name + ' · ' + (yes ? t('허용', 'Allowed') : t('사용 불가', 'Unavailable'));
+      what.textContent = about;
+      li.append(head, what);
+      return li;
+    }));
+    setText($('access-info-where'), accessWhere());
+    accessInfo.showModal();
+    $('access-info-close').focus();
+  }
+  $('access-badge').addEventListener('click', openAccessInfo);
+  $('access-badge').addEventListener('keydown', event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    openAccessInfo();
+  });
+  $('access-info-close')?.addEventListener('click', () => accessInfo.close());
+  accessInfo?.addEventListener('click', event => { if (event.target === accessInfo) accessInfo.close(); });
+  accessInfo?.addEventListener('close', () => { const b = $('access-badge'); if (!b.hidden) b.focus({ preventScroll: true }); });
+
+  const accessName = () => ACCESS_NAME.get(access);
+  const reads = () => sessionOpen;
+  function forgetAccess() {
+    trustOn = false;
+    access = '';
+    sessionOpen = false;
+    accessKnown = false;
+    window.madangAccess = '';
+    trust?.apply('');
+    paintAccess();
+  }
+
+  return { registered, viewOnly, approver, directsDots, givesMore, dotReads, take: takeAccess, name: accessName, reads, clear: forgetAccess };
+}

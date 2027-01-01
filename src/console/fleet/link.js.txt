@@ -1,0 +1,131 @@
+// Connecting the room of a lead on the CLI to a project, whose PC's agents it can then call.
+function createLink({ dom, words, pcs, roomlist, now }) {
+  const { t, create, setText, button, whenBack, option, openDialog, makeSheet, theRoom } = dom;
+  const { isWorkspace, ROOM_NAME_MAX, roomNameOf, manageProblem } = words;
+  const { projectName, hostOf } = pcs;
+  const { openList, label, refreshOpen } = roomlist;
+
+  let linkSheet = null, linkJob = '', linking = false;
+  const NOT_CONNECTED = '';
+  function buildLink() {
+    const s = makeSheet('fleet-connect', true);
+    setText(s.title, t('프로젝트에 연결', 'Connect to a project'));
+    const field = (id, text, input) => {
+      const label = create('label', 'field', text);
+      label.htmlFor = input.id = id;
+      s.body.append(label, input);
+      return input;
+    };
+    const pick = field('fleet-connect-project', t('프로젝트', 'Project'), create('select'));
+    const name = field('fleet-connect-name', t('이 프로젝트에서 쓸 방 이름', 'Name in this project'), create('input', 'room-name-input'));
+    Object.assign(name, { type: 'text', maxLength: ROOM_NAME_MAX, autocomplete: 'off', spellcheck: false });
+    const note = create('p', 'hint link-note');
+    const msg = create('p', 'form-msg');
+    msg.setAttribute('role', 'alert');
+    s.body.append(note, msg);
+    const submit = create('button', 'primary', '');
+    submit.type = 'submit';
+    const cancel = button('quiet', t('취소', 'Cancel'), () => s.dialog.close());
+    s.foot.append(cancel, submit);
+    Object.assign(s, { pick, name, note, msg, cancel, submit });
+    pick.addEventListener('change', () => { setText(msg, ''); paintLink(); });
+    name.addEventListener('input', () => { name.removeAttribute('aria-invalid'); setText(msg, ''); });
+    s.shell.addEventListener('submit', event => { event.preventDefault(); submitLink(); });
+    s.dialog.addEventListener('cancel', event => { if (linking) event.preventDefault(); });
+    s.dialog.addEventListener('close', () => {
+      if (s.dialog.open) return;
+      linkJob = '';
+      if (s.opener?.isConnected && !s.opener.closest('[hidden]')) s.opener.focus({ preventScroll: true });
+      s.opener = null;
+    });
+    return s;
+  }
+  const linkPick = () => {
+    const i = linkSheet.pick.value.indexOf('/');
+    return i < 0 ? null : { hostId: linkSheet.pick.value.slice(0, i), projectId: linkSheet.pick.value.slice(i + 1) };
+  };
+  function paintLink() {
+    const s = linkSheet, r = openList.get(linkJob);
+    if (!s || !r) return;
+    const to = linkPick(), leave = s.pick.value === NOT_CONNECTED && !!r.hostId;
+    const same = !!to && to.hostId === r.hostId && to.projectId === r.projectId;
+    s.name.disabled = linking || !to;
+    s.pick.disabled = s.close.disabled = s.cancel.disabled = linking;
+    setText(s.note, to ? '' : leave ? t('연결을 풀면 그 PC의 에이전트를 이 방에서 부를 수 없습니다.', 'Once disconnected, this room can no longer call the agents of that PC.')
+      : t('원하는 프로젝트가 없으면 이 화면을 닫고 PC의 ‘프로젝트 추가’로 먼저 추가하세요.', 'If the project is missing, close this and add it first with ‘Add project’ on its PC.'));
+    s.note.hidden = !!to;
+    s.submit.disabled = linking || !(to || leave);
+    setText(s.submit, linking ? t('저장 중…', 'Saving…') : leave ? t('연결 풀기', 'Disconnect') : same ? t('이름 저장', 'Save name') : t('연결', 'Connect'));
+  }
+  // The room may have gone from the list meanwhile.
+  function repaintLink() {
+    if (!linkSheet?.dialog.open) return;
+    if (openList.has(linkJob)) paintLink();
+    else if (!linking) linkSheet.dialog.close();
+  }
+  function closeLink() { if (linkSheet?.dialog.open) linkSheet.dialog.close(); }
+  function connectRoom(job, opener) {
+    const r = openList.get(job);
+    if (!now.ctx || !r?.cli || now.opening || linking || openDialog()) return false;
+    linkSheet ||= buildLink();
+    const s = linkSheet;
+    linkJob = job;
+    s.opener = opener || null;
+    setText(s.lede, t(theRoom(label(job, false)) + '이 고른 프로젝트의 방이 되고, 그 PC의 에이전트도 부를 수 있습니다.',
+      'This puts ' + theRoom(label(job, false)) + ' into the project you choose. It can then call the agents of that PC too.'));
+    s.pick.replaceChildren(option(NOT_CONNECTED, r.hostId ? t('연결하지 않음', 'Not connected') : t('프로젝트 고르기', 'Choose a project')));
+    for (const h of now.hosts) {
+      const group = create('optgroup');
+      group.label = h.title + (h.online ? '' : t(' · 오프라인', ' · offline'));
+      for (const p of h.projects) group.append(option(h.id + '/' + p.id, isWorkspace(p.id) ? p.name + t(' · 폴더를 정하지 않음', ' · no folder chosen') : p.name));
+      if (group.children.length) s.pick.append(group);
+    }
+    const here = r.hostId + '/' + r.projectId;
+    if (r.hostId && [...s.pick.options].some(o => o.value === here)) s.pick.value = here;
+    s.name.value = r.roomName || roomNameOf(job.split('/').pop());
+    s.name.removeAttribute('aria-invalid');
+    setText(s.msg, '');
+    paintLink();
+    s.dialog.showModal();
+    s.pick.focus();
+    return true;
+  }
+  async function submitLink() {
+    const s = linkSheet, mine = now.ctx, job = linkJob, to = linkPick(), name = roomNameOf(s.name.value);
+    if (linking || s.submit.disabled || !mine) return;
+    if (to && !name) {
+      s.name.setAttribute('aria-invalid', 'true');
+      setText(s.msg, t('방 이름을 입력하세요.', 'Enter a room name.'));
+      return s.name.focus();
+    }
+    const back = whenBack(), project = to && projectName(to.hostId, to.projectId);
+    // Without a folder it is the PC it goes to.
+    const place = !to ? '' : isWorkspace(to.projectId) ? hostOf(to.hostId)?.title : t('‘' + project + '’ 프로젝트', 'project ‘' + project + '’');
+    linking = true;
+    setText(s.msg, '');
+    paintLink();
+    try {
+      await mine.request('room-manage', to ? { action: 'connect', job, ...to, name } : { action: 'disconnect', job });
+      if (now.ctx !== mine) return;
+      linking = false;
+      s.dialog.close();
+      // The refresh first: it writes its own line, which would replace this one.
+      refreshOpen(mine);
+      mine.tell(to ? t(theRoom(name) + '을 ' + place + '에 연결했습니다.', 'Connected ' + theRoom(name) + ' to ' + place + '.')
+        : t(theRoom(job) + '의 프로젝트 연결을 풀었습니다.', 'Disconnected ' + theRoom(job) + ' from its project.'));
+    } catch (err) {
+      if (now.ctx !== mine) return;
+      if (err?.status === 401) { linking = false; s.dialog.close(); return mine.expired(); }
+      setText(s.msg, err?.code === 'project_closed' || err?.code === 'project_deleted'
+        ? t('닫거나 삭제한 프로젝트입니다. 다른 프로젝트를 고르세요.', 'This project was closed or deleted. Choose another one.') : manageProblem(err, 'connect'));
+    } finally {
+      linking = false;
+      if (s.dialog.open) {
+        paintLink();
+        back();
+      }
+    }
+  }
+
+  return { repaint: repaintLink, close: closeLink, connectRoom };
+}

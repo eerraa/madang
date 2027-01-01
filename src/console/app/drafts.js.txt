@@ -1,0 +1,168 @@
+// What the owner is writing, for every room: texts, recipients, files and the choice of conversation. Owns the draft of the open room and
+// keeps drafts over a change of the language.
+function createDrafts({ dom, notice, now }) {
+  const { $, t } = dom;
+  const { tell } = notice;
+  const body = $('body'), op = $('op');
+
+  const drafts = new Map();
+  // session: for one PC recipient, whether the draft continues, branches or starts a conversation.
+  // { target, id, choice: 'resume' | 'fork' | 'send', manual }
+  // dot: an exclusive Dot worker target, kept per room in memory only (never stored):
+  //   null | { kind: 'spawn', dot, model, effort } | { kind: 'worker', id } | { kind: 'add', id, opId }. It and selected never both hold.
+  //   add: something more for what that worker is at (opId), for nothing that comes after it.
+  //   lead: a new worker that leads and may ask helpers, other Dots, for parts of the task.
+  // suggest: the page may still choose the recipient itself (suggestDot). Over once the owner has touched the recipients or a choice
+  //   was lost, until the next task is sent.
+  // again: the request (its task's id) whose text was put back into the box, until it is sent or cleared.
+  const newDraft = () => ({
+    mode: 'send', link: null, selected: new Set(), texts: new Map(), session: null, dot: null, scope: '', asIs: false, suggest: true, again: '', attached: new Map()
+  });
+  let draft = newDraft();
+  const mode = () => draft.link?.op || draft.mode;
+  const textKey = () => draft.link ? JSON.stringify([draft.link.op, draft.link.id]) : 'compose';
+  // Files belong to the text they were added to: an answer never takes along those of the instruction being written.
+  const filesOf = () => draft.attached.get(textKey()) || draft.attached.set(textKey(), []).get(textKey());
+
+  function remember() {
+    if (!now.job) return;
+    draft.texts.set(textKey(), {
+      value: body.value, start: body.selectionStart, end: body.selectionEnd,
+      direction: body.selectionDirection, top: body.scrollTop
+    });
+  }
+
+  function restore(initial = '') {
+    op.value = draft.mode;
+    const saved = draft.texts.get(textKey());
+    body.value = saved?.value ?? initial;
+    const end = body.value.length;
+    body.setSelectionRange(saved?.start ?? end, saved?.end ?? end, saved?.direction ?? 'none');
+    body.scrollTop = saved?.top ?? 0;
+  }
+
+  // ---------- unsent drafts across a language switch ----------
+
+  // Switching the language reloads the page (language.js). Every unsent text of each room (the compose box, any linked
+  // reply such as an answer, and the scope written for a Dot's task with what was decided for that task) is kept for that
+  // one reload in this tab's sessionStorage and put back when its room opens again. The kept drafts carry a marker of the
+  // signed-in session (a SHA-256 digest of its CSRF value, never the value itself); after the reload they are used only
+  // when the same session signs the page in again, and dropped for any other or signed-out session. Signing out or losing
+  // the session clears them. Nothing is sent or shared.
+  const DRAFT_KEY = 'madang.console.drafts';
+  const DRAFT_TTL = 10 * 60 * 1000;
+  const keptDrafts = new Map();
+  let draftMark = '';
+  let storedDrafts = null;
+  try {
+    const raw = sessionStorage.getItem(DRAFT_KEY);
+    sessionStorage.removeItem(DRAFT_KEY);
+    const data = raw ? JSON.parse(raw) : null;
+    if (data && Number.isFinite(data.at) && Date.now() - data.at < DRAFT_TTL && typeof data.mark === 'string' && data.mark &&
+        Array.isArray(data.rooms)) storedDrafts = data;
+  } catch { /* No storage in this browser: nothing kept. */ }
+  async function sessionMark(token) {
+    try {
+      const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('madang.console.drafts\n' + token)));
+      return [...bytes.slice(0, 16)].map(b => b.toString(16).padStart(2, '0')).join('');
+    } catch {
+      return '';
+    }
+  }
+  // Called once the session is known: drafts kept by this very session come back, any others are dropped.
+  function adoptDrafts(mark) {
+    draftMark = mark;
+    const data = storedDrafts;
+    storedDrafts = null;
+    if (!data || !mark || data.mark !== mark) return;
+    for (const row of data.rooms.slice(0, 64)) {
+      if (!Array.isArray(row) || typeof row[0] !== 'string' || !row[0] || !Array.isArray(row[1])) continue;
+      const texts = new Map();
+      for (const entry of row[1].slice(0, 32)) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[0] && typeof entry[1] === 'string' && entry[1].trim())
+          texts.set(entry[0].slice(0, 500), entry[1].slice(0, 100000));
+      }
+      const scope = typeof row[4] === 'string' ? row[4].slice(0, 2000) : '';
+      if (texts.size || scope.trim()) keptDrafts.set(row[0], { texts, note: row[2] === 'note', suggest: row[3] === true, scope, asIs: row[5] === true });
+    }
+  }
+  function forgetDrafts() {
+    keptDrafts.clear();
+    storedDrafts = null;
+    draftMark = '';
+    try { sessionStorage.removeItem(DRAFT_KEY); } catch { /* No storage. */ }
+  }
+  // A request nobody knows the outcome of yet cannot be sent again as the same one after a reload: language.js waits for it.
+  window.madangPending = () => !!now.pending;
+  // Files picked for a message are not kept across a reload: language.js asks before it drops them.
+  window.madangDraftFiles = () => [...drafts.values()].reduce((n, d) => n + [...d.attached.values()].flat().length, 0);
+  // language.js calls this right before it reloads. True when every written draft was kept.
+  window.madangKeepDraft = () => {
+    try {
+      remember();
+      const rooms = [];
+      for (const [room, d] of drafts) {
+        // Every nonempty text of the room: the compose box and each linked reply (answer, replace) under its own key.
+        const texts = [...d.texts].filter(([k, v]) => typeof k === 'string' && typeof v?.value === 'string' && v.value.trim()).map(([k, v]) => [k, v.value]);
+        if (texts.length || d.scope.trim()) rooms.push([room, texts, d.mode, d.suggest, d.scope, d.asIs]);
+      }
+      // Drafts kept from before this reload whose room was not opened yet are carried over as they are.
+      for (const [room, k] of keptDrafts) if (!drafts.get(room)?.texts.size) rooms.push([room, [...k.texts], k.note ? 'note' : 'send', k.suggest, k.scope, k.asIs]);
+      if (!rooms.length) { sessionStorage.removeItem(DRAFT_KEY); return true; }
+      // Without a signed-in session there is nothing to bind the drafts to, so none are kept.
+      if (!now.csrf || !draftMark) return false;
+      sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ at: Date.now(), mark: draftMark, rooms }));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // The draft of the room that is open now.
+  function openDraft() {
+    draft = drafts.get(now.job) || newDraft();
+    if (!now.job) return;
+    drafts.set(now.job, draft);
+    takeKeptDraft(now.job, draft);
+  }
+  function dropDraft(gone) { drafts.delete(gone); }
+  // The text stays; recipients and the session choice may change meanwhile.
+  function unpick(gone) {
+    const kept = drafts.get(gone);
+    if (!kept) return;
+    kept.selected.clear();
+    kept.session = null;
+  }
+  function clearDrafts() {
+    drafts.clear();
+    draft = newDraft();
+    forgetDrafts();
+    body.value = '';
+  }
+  function takeKeptDraft(room, d) {
+    const kept = keptDrafts.get(room);
+    if (!kept) return;
+    keptDrafts.delete(room);
+    let linked = false;
+    // A note stays a note, and recipients the owner had picked are picked again by the owner, not by the page.
+    if (kept.note) d.mode = 'note';
+    d.suggest = kept.suggest;
+    d.scope ||= kept.scope;
+    d.asIs ||= kept.asIs;
+    for (const [key, value] of kept.texts) {
+      if (d.texts.get(key)?.value) continue;
+      d.texts.set(key, { value, start: value.length, end: value.length, direction: 'none', top: 0 });
+      if (key !== 'compose') linked = true;
+    }
+    tell(linked
+      ? t('언어를 바꾸기 전에 쓰던 글을 되살렸습니다. 답장으로 쓰던 글은 같은 메시지에서 다시 답장을 고르면 나타납니다.',
+        'Restored what you were writing before the language change. A reply you were writing comes back when you choose the same reply again.')
+      : t('언어를 바꾸기 전에 쓰던 글을 되살렸습니다.', 'Restored what you were writing before the language change.'));
+  }
+  const dotActive = () => !!draft.dot && draft.mode === 'send' && !draft.link;
+  const adding = () => dotActive() && draft.dot.kind === 'add';
+
+  return {
+    get draft() { return draft; }, mode, textKey, filesOf, remember, restore, markOf: sessionMark, adopt: adoptDrafts,
+    open: openDraft, drop: dropDraft, unpick, clear: clearDrafts, dotActive, adding
+  };
+}

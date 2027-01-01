@@ -1,0 +1,698 @@
+// The work console. This part owns the session, the open room and its snapshot, and wires the other parts together: each gets
+// what it needs here, and what only a later part can do as a function. One reader, one session.
+function startApp() {
+  // A setup link, or the link with which This PC settings opens this console, carries a one-time token in the fragment.
+  // Take it into memory and drop it from the address bar before anything else runs.
+  const SETUP = /^#setup=([A-Za-z0-9_-]{43})$/;
+  const ENROLL = /^#enroll=([A-Za-z0-9_-]{43})$/;
+  // invite registers this browser by itself once it has signed in (trust.js). A browser that is registered already ignores it.
+  let setupLink = '', setupBad = false, invite = '';
+  function takeSetup() {
+    const hash = location.hash;
+    const setup = hash.startsWith('#setup=');
+    if (!setup && !hash.startsWith('#enroll=')) return false;
+    window.history.replaceState(window.history.state, '', location.pathname + location.search);
+    const match = (setup ? SETUP : ENROLL).exec(hash);
+    if (!setup) invite = match ? match[1] : '';
+    else if (match) setupLink = match[1];
+    else setupBad = true;
+    return true;
+  }
+  takeSetup();
+
+  // fleet.js loads first.
+  const fleet = window.madangFleet;
+  // trust.js loads first: the registration of this browser, and what a registered device lets in.
+  const trust = window.madangTrust || null;
+
+  let csrf = '', job = '', room = null, fresh = false;
+  let busy = false, roomList = [];
+  // listed: the room list has come since the sign-in. Until then the page says that it is loading, not that there is nothing.
+  let listed = false;
+  // cut: the list ends at the server's limit. beyond: the room past that end which it is to name all the same.
+  let cut = false, beyond = '';
+  // What the page shows at this moment, for every part to read. Each value has one owner, who alone changes it.
+  const now = {
+    get csrf() { return csrf; }, get job() { return job; }, get room() { return room; }, get fresh() { return fresh; },
+    get busy() { return busy; }, get roomList() { return roomList; }, get listed() { return listed; },
+    get draft() { return drafts.draft; }, get pending() { return compose.pending; }, get watch() { return timeline.watch; },
+    get only() { return timeline.only; }
+  };
+
+  const page = createPage();
+  const dom = createDom({ page });
+  const words = createWords({ dom, trust });
+  const notice = createNotice({ dom });
+  const http = createHttp({ dom, now, deviceLost });
+  const { $, t, create, setText, sync, phone, passkeys } = dom;
+  const { deviceText, expired, offline, setupCommand } = words;
+  const { told, tell, confirmAction } = notice;
+  const { request } = http;
+  const boot = $('boot'), login = $('login'), app = $('app'), password = $('password'), rooms = $('rooms'), roomJumps = $('room-jumps'), loginMsg = $('login-msg');
+
+  const loading = t('최신 기록을 확인하고 있습니다…', 'Checking for the latest messages…');
+  const reader = createReader({
+    request, noteProject, isHidden: () => document.hidden,
+    getSelection: () => ({ signedIn: !!csrf, busy, list: 'rooms' + (beyond && '?job=' + encodeURIComponent(beyond)), job, path: job && timeline.roomPath(), revision: room ? room.revision : null, gone: goneJobs.has(job) }),
+    begin(manual) {
+      if (!manual) return;
+      tell(loading);
+      fleet.reload();
+    },
+    lacks(result) {
+      const at = wantedJob || job;
+      if (!result.more || !at || at === beyond || result.rooms.some(r => r.job === at)) return false;
+      beyond = at;
+      return true;
+    },
+    renderRooms(result) {
+      // Taken before anything above the history (questions, recipients, tasks) changes height.
+      const held = timeline.anchor();
+      cut = result.more === true;
+      renderRooms(result.rooms);
+      trust?.waiting(result.waiting);
+      // Without a room the project chooser takes over; it reports its own loading and empty states.
+      if (!job && [loading, offline].includes(told())) tell('');
+      return held;
+    },
+    changeable: (next, held) => timeline.changeable(next, !!held),
+    renderRoom(next, { kept: held, sameRoom, questionId }) {
+      // A different room after renderRooms() opens fresh, at its newest message.
+      renderRoom(next, sameRoom ? timeline.keepReaderScroll(held) : null);
+      if (now.watch?.jump) {
+        tell(t('#' + now.watch.id + ' 메시지는 이 방에 없습니다.', '#' + now.watch.id + ' is not in this room.'));
+        return timeline.openTask();
+      }
+      if (questionId !== null) {
+        if (!sameRoom) return tell(t('질문이 있던 방에 더 이상 참여할 수 없습니다.', 'You can no longer take part in the room the question was in.'));
+        timeline.showCard(questionId);
+        compose.act(questionId, 'answer');
+      } else if ([loading, offline, '참여 중인 방이 없습니다.', 'You are not in any room.'].includes(told())) {
+        tell(now.pending ? t('이전 요청의 처리 여부를 확인한 뒤 같은 요청으로 다시 보내세요.',
+          'Check whether the previous request went through, then send the same request again.')
+          : '');
+      }
+    },
+    failed(err) {
+      if (err.status === 401) return signedOut(expired);
+      fresh = false;
+      controls();
+      tell(err.code === 'device_clock' ? deviceText(err.code) : offline);
+    }
+  });
+  const { refresh } = reader;
+
+  const access = createAccess({ dom, words, trust });
+  const record = createRecord({ dom, words, now, fleet });
+  const people = createPeople({ dom, words, record, now, fleet });
+  const drafts = createDrafts({ dom, notice, now });
+  const timeline = createTimeline({
+    dom, words, notice, http, record, people, now, fleet, refresh, controls, writeHash, signedOut,
+    paintTasks: () => tasks.paint(), paintPeople: () => participants.paint(), act: (id, action) => compose.act(id, action),
+    handoff: id => handover.handoff(id), handover: (id, key) => handover.handover(id, key), handoverTargets: result => recipients.handoverTargets(result),
+    nextFor: id => recipients.nextFor(id), goOn: id => recipients.goOn(id)
+  });
+  const recipients = createRecipients({
+    dom, words, notice, access, record, people, drafts, now, fleet, controls, openTask: timeline.openTask, jumpTo: timeline.jumpTo,
+    manageActions: worker => workers.manageActions(worker), endIdle: dot => workers.endIdle(dot),
+    act: (id, action) => compose.act(id, action), updateSubmit: () => compose.updateSubmit()
+  });
+  const workers = createWorkers({
+    dom, words, notice, http, access, people, now, fleet, hold, release, stale, refresh, signedOut,
+    paintTargets: recipients.paint, lightUp: recipients.lightUp, dotSays: recipients.dotSays, goInbox: (next, kind) => inbox.goInbox(next, kind)
+  });
+  const tasks = createTasks({
+    dom, words, notice, access, record, people, now, fleet, controls, openRoom: visitRoom,
+    openTask: timeline.openTask, jumpTo: timeline.jumpTo, showOnly: timeline.showOnly, historyOpen: timeline.historyOpen, openHistory: timeline.openHistory,
+    makeScope: timeline.makeScope, paintScope: timeline.paintScope, act: (id, action) => compose.act(id, action), addTo: recipients.addTo,
+    nextFor: recipients.nextFor, goOn: recipients.goOn,
+    putBack: id => handover.putBack(id),
+    labelRooms: () => inbox.labelRooms(), paintInbox: () => inbox.paint()
+  });
+  const conversation = createConversation({
+    dom, words, notice, access, record, people, now, fleet, controls, paintUsage: timeline.paintUsage, handoff: id => handover.handoff(id)
+  });
+  const files = createFiles({
+    dom, words, notice, http, access, drafts, now, hold, release, controls, refresh, signedOut, dotScopeOf: recipients.dotScopeOf
+  });
+  const handover = createHandover({
+    dom, words, notice, access, record, people, drafts, now, fleet, controls,
+    handoverTargets: recipients.handoverTargets, dotReady: recipients.dotReady, pickDot: recipients.pickDot, paintTargets: recipients.paint
+  });
+  const compose = createCompose({
+    dom, words, notice, http, access, record, people, drafts, now, fleet, hold, release, stale, controls, refresh, signedOut,
+    openTask: timeline.openTask, putRequestAway: tasks.putRequestAway, planMessage: conversation.planMessage, effective: conversation.effective,
+    paintFiles: files.paintFiles, withFiles: files.withFiles, dotReady: recipients.dotReady, dotSays: recipients.dotSays, lightUp: recipients.lightUp, suggestDot: recipients.suggestDot,
+    dropUnusable: recipients.dropUnusable, paintTargets: recipients.paint,
+    asIs: recipients.asIs, dotScopeOf: recipients.dotScopeOf, scopeReady: recipients.scopeReady, foldScope: recipients.foldScope, checkScope: recipients.checkScope
+  });
+  const inbox = createInbox({
+    dom, words, people, now, fleet, refresh, goRoom, stillSending, paintTitle,
+    openTask: timeline.openTask, isPutAway: tasks.isPutAway, showTasks: tasks.showTasks
+  });
+  const participants = createParticipants({ dom, words, people, now, showOnly: timeline.showOnly });
+  const security = createSecurity({
+    dom, words, notice, http, access, now, trust, controls, refresh, stopReading: reader.stop, loadSession, noSession, registerAgain, showApp, signedOut
+  });
+  // Whether this browser was signed in when it was last here, so that an expired sign-in is called that.
+  const IN = 'madang.console.in';
+  const wasIn = (() => { try { return !!localStorage.getItem(IN); } catch { return false; } })();
+  const signin = createSignin({
+    dom, words, notice, http, access, now, trust, hold, release, refresh, schedule: reader.schedule, loadSession, noSession, entered, wasIn, showApp,
+    signedOut, enterTrust, showLogin
+  });
+
+  // One thing at a time: nothing else is sent or read meanwhile.
+  function hold() {
+    reader.stop();
+    busy = true;
+    controls();
+  }
+  function release() {
+    busy = false;
+    controls();
+  }
+  // Something was sent: what is on screen is no longer the last word.
+  function stale() { fresh = false; }
+
+  // Rooms deleted from this page: a list or snapshot fetched before the deletion never brings them back.
+  const goneJobs = new Set();
+  // job -> hostId \0 projectId, from room lists and snapshots, to find a project's rooms when it changes.
+  const jobProjects = new Map();
+  const projectOf = (hostId, projectId) => hostId + '\u0000' + projectId;
+  function noteProject(r) {
+    if (!r || typeof r.job !== 'string' || !r.job) return;
+    if (typeof r.hostId === 'string' && r.hostId && typeof r.projectId === 'string' && r.projectId) jobProjects.set(r.job, projectOf(r.hostId, r.projectId));
+    else jobProjects.delete(r.job);
+  }
+
+  // ---------- room address: #/room/<job>, and #/room/<job>/<message> for one task of it ----------
+
+  // The open room lives in the address, so it can be bookmarked, shared with yourself and survives a reload.
+  // The fragment never reaches the server; a room that is not in the open list falls back to the first one.
+  const ROOM_HASH = /^#\/room\/(.+?)(?:\/(m\d{1,15}))?$/;
+  const hashTask = () => ROOM_HASH.exec(location.hash)?.[2] || '';
+  function hashJob() {
+    const match = ROOM_HASH.exec(location.hash);
+    if (!match) return '';
+    try { return decodeURIComponent(match[1]).slice(0, 500); } catch { return ''; }
+  }
+  let wantedJob = hashJob(), wantedTask = hashTask();
+  function writeHash() {
+    // Signed out, the address keeps the room so signing in again comes back to it.
+    if (!csrf) return;
+    const want = job ? '#/room/' + encodeURIComponent(job) + (now.watch ? '/' + now.watch.id : '') : '';
+    if (location.hash === want || (!want && !location.hash)) return;
+    const url = location.pathname + location.search + want;
+    // A move between two rooms is a step Back can undo; the first room of a visit replaces the address.
+    if (want && ROOM_HASH.test(location.hash)) window.history.pushState(window.history.state, '', url);
+    else window.history.replaceState(window.history.state, '', url);
+  }
+
+  // What the permission panel may use of this page, also between two rooms: an answer still on its way is said then too.
+  const permissionContext = { get csrf() { return csrf; }, refresh: () => refresh(true), tell };
+
+  function switchRoom(next, task = '') {
+    // The last choice counts, not a room that was still being looked for.
+    wantedJob = wantedTask = '';
+    if (job === next) return;
+    drafts.remember();
+    job = next;
+    timeline.open(task);
+    writeHash();
+    room = null;
+    window.madangPermissions(null, permissionContext);
+    fleet.room(null);
+    fresh = false;
+    drafts.open();
+    rooms.value = job;
+    paintTitle();
+    recipients.clear();
+    tasks.clearTasks();
+    drafts.restore();
+    controls();
+  }
+
+  // What can be pressed now, everywhere. Each part paints its own.
+  function controls() {
+    const locked = busy || !!now.pending;
+    conversation.settle();
+    $('logout').disabled = busy;
+    $('refresh').disabled = busy;
+    $('projects-toggle').disabled = busy;
+    rooms.disabled = locked || !roomList.length;
+    if (roomJumps) roomJumps.hidden = !job;
+    $('settings').disabled = busy || !access.approver();
+    compose.paint(locked);
+    recipients.lock(locked);
+    compose.paintAgain();
+    inbox.lock(locked);
+    workers.paintButton();
+    timeline.lock(locked || !fresh || access.viewOnly());
+    tasks.lock(locked || !fresh || access.viewOnly());
+    conversation.paint(locked);
+    compose.paintProblem(locked);
+  }
+
+  // The tab names the screen first, then where the owner is: the project list, or project · room · PC.
+  const SCREEN = t('작업 콘솔', 'Work console');
+  function paintTitle() {
+    const where = app.hidden ? '' : app.dataset.view === 'projects' ? t('프로젝트와 방', 'Projects and rooms') : job ? fleet.label(job) : '';
+    const next = SCREEN + ' · ' + (where || t('마당', 'Madang'));
+    if (document.title !== next) document.title = next;
+    // The select can cut a long label short; the full one stays a hover away.
+    const full = job && !app.hidden ? fleet.label(job) : '';
+    if (rooms.title !== full) rooms.title = full;
+  }
+  new MutationObserver(paintTitle).observe(app, { attributes: true, attributeFilter: ['data-view', 'hidden'] });
+
+  // How often somebody chose a room. The last choice counts, not an answer that would open a room asked for before it.
+  let picks = 0;
+  // fleet.js opens a project's room. Returns false when the switch has to wait.
+  function openRoom(next) {
+    if (goneJobs.has(next) || stillSending()) return false;
+    picks++;
+    switchRoom(next);
+    refresh(true);
+    return true;
+  }
+  // Whether something sent is still on its way, which is then said.
+  function stillSending() {
+    if (!busy && !now.pending) return false;
+    tell(t('진행 중인 요청이 끝난 뒤 다시 시도하세요.', 'Try again after the current request finishes.'));
+    return true;
+  }
+  // To a room that the list may leave out although it is open. Such a one opens with the next list, which is asked for it by name
+  // (lacks, renderRooms), so a refresh has to follow.
+  function goRoom(next, task = '') {
+    picks++;
+    if (next === job || roomList.some(r => r.job === next)) return switchRoom(next, task);
+    wantedJob = next;
+    wantedTask = task;
+  }
+  // A room that a task names. A closed one is not in the list, and opening it would end in the first room: its record opens.
+  function visitRoom(id) {
+    if (roomList.some(r => r.job === id)) return openRoom(id);
+    timeline.openHistory(id);
+  }
+  function renderRooms(all) {
+    const list = all.filter(r => !goneJobs.has(r?.job));
+    for (const r of list) noteProject(r);
+    // A retry that can only go to a deleted room is over; the room it was for no longer exists.
+    if (now.pending && !busy && goneJobs.has(now.pending.job)) compose.dropPending();
+    roomList = list;
+    listed = true;
+    fleet.rooms(list, !!now.pending, cut);
+    let next = (list.some(r => r.job === job) || now.pending) ? job : (list[0]?.job || '');
+    let task = '';
+    // The room named in the address, once the list that may hold it has arrived.
+    if (wantedJob && !now.pending && !busy) {
+      if (list.some(r => r.job === wantedJob)) { next = wantedJob; task = wantedTask; }
+      else if (list.length) tell(job && next === job ? t('그 방은 열린 방 목록에 없습니다.', 'That room is not among the open rooms.')
+        : t('주소의 방은 열린 방 목록에 없습니다. 첫 방을 엽니다.', 'The room in the address is not among the open rooms. Opening the first room.'));
+      if (list.length) wantedJob = wantedTask = '';
+    }
+    sync(rooms, list, r => r.job, () => create('option'), (option, r) => {
+      if (option.value !== r.job) option.value = r.job;
+    });
+    // Without a room there is none to choose.
+    for (const node of [rooms, rooms.labels[0]]) node.hidden = !list.length;
+    inbox.labelRooms();
+    if (rooms.value !== next) rooms.value = next;
+    inbox.paintQuestions();
+    if (next !== job) switchRoom(next, task);
+    // If the address named a room that does not exist, it now names the room on screen.
+    if (job && hashJob() !== job) writeHash();
+    inbox.paint();
+    controls();
+  }
+
+  // The server takes no task for the agents of this PC from this device, so none is offered. Accepting and withdrawing stay.
+  function barAgents({ targets, messages, threads }) {
+    const pc = new Set(targets.filter(fleet.isPC).map(x => x.id));
+    for (const x of targets) if (pc.has(x.id) && !x.disabled) x.disabled = x.barred = true;
+    for (const m of [...messages, ...(threads || [])])
+      m.actions = m.actions?.filter(action => !pc.has(action === 'answer' ? m.from : ['resume', 'fork', 'replace'].includes(action) ? m.to : ''));
+  }
+
+  // held: the reader's anchor from before this refresh, or null when they were at the newest message.
+  function renderRoom(next, held = null) {
+    const opening = !room;
+    room = timeline.keepOlder(next, !!held);
+    // Dot thread workers never take mail from this compose box: the Dot dispatches their task. Drop any such
+    // row a server might list, so no unusable recipient appears.
+    if (Array.isArray(room.targets)) room.targets = room.targets.filter(x => !people.isDotWorkerTarget(x));
+    else room.targets = [];
+    if (window.madangPermission.barred(room.permission)) barAgents(room);
+    window.madangPermissions(room, permissionContext);
+    fleet.room(room);
+    recipients.dropUnusable();
+    recipients.suggestDot(opening);
+    timeline.countNew(!opening && !!held);
+    recipients.paint();
+    inbox.labelRooms();
+    timeline.paint();
+    inbox.paintQuestions();
+    participants.paint();
+    fresh = true;
+    controls();
+    timeline.settleView(opening, held);
+    inbox.arrive();
+  }
+
+  // The page's activity keeps the session open; it is told at most once a minute.
+  let lastActivity = -Infinity;
+  const ACTIVE_AGAIN = 60000;
+  for (const type of ['pointermove', 'pointerdown', 'wheel', 'keydown', 'input', 'click']) window.addEventListener(type, event => {
+    if (document.hidden) return;
+    // A device clock correction must not suppress real input until its former wall time returns.
+    const activeAt = performance.now();
+    if (event.isTrusted && csrf && activeAt - lastActivity >= ACTIVE_AGAIN) {
+      const session = csrf;
+      lastActivity = activeAt;
+      request('activity', {}).catch(err => { if (err.status === 401 && csrf === session) signedOut(expired); });
+    }
+    reader.touch();
+  }, { capture: true, passive: true });
+
+  rooms.addEventListener('change', () => {
+    if (busy || now.pending) return;
+    fleet.hide(false);
+    goRoom(rooms.value);
+    refresh(true);
+  });
+  $('refresh').addEventListener('click', () => refresh(true));
+  document.addEventListener('visibilitychange', reader.lookAgain);
+
+  async function loadSession(controller) {
+    const was = csrf, session = await request('session', undefined, controller);
+    if (typeof session?.csrf !== 'string' || !session.csrf) throw new Error('No session');
+    const mark = await drafts.markOf(session.csrf);
+    if (csrf !== was) return; // Signed out meanwhile.
+    access.take(session);
+    csrf = session.csrf;
+    drafts.adopt(mark);
+    noteIn(mark || '1');
+  }
+  // The tabs of a browser share one sign-in. After a new one in another tab, what this page sends has to carry the token of that.
+  window.addEventListener('storage', event => { if (csrf && event.key === IN && event.newValue) loadSession().catch(() => {}); });
+  function noSession() { csrf = ''; }
+  // An invitation is for a browser that is not in yet.
+  function entered() { invite = ''; }
+  // A signed-in page was already moved to registration by deviceLost().
+  function registerAgain() {
+    if (trust.active()) return;
+    clearApp();
+    enterTrust('');
+  }
+
+  // Rooms that stopped being usable. how: 'room' (one room deleted for good) or 'project' (its
+  // project was deleted, which deletes its rooms; a restored project gets new rooms): drafts go and
+  // later lists or snapshots never re-add them. 'closed' (its project was closed): the written text
+  // stays for a reopen; recipients and the session choice go as they may change meanwhile.
+  // The room on screen moves to next (a deleted room: its project's main room), otherwise to
+  // whatever room the list offers; while a request is in flight, that waits for the list after it.
+  // Returns whether the view moved to next.
+  function retireRooms(jobs, how, next = '') {
+    const forget = how !== 'closed';
+    const set = new Set(jobs.filter(j => typeof j === 'string' && j));
+    if (!set.size) return false;
+    const here = set.has(job);
+    let dropped = false;
+    if (here && !forget) drafts.remember();
+    for (const gone of set) {
+      if (forget) {
+        goneJobs.add(gone);
+        drafts.drop(gone);
+        jobProjects.delete(gone);
+      } else {
+        drafts.unpick(gone);
+      }
+      // An unconfirmed retry for a room that is gone or closed can never land; stop offering it.
+      if (now.pending?.job === gone && !busy) {
+        compose.dropPending();
+        dropped = true;
+      }
+    }
+    let moved = false;
+    if (!busy) {
+      const rest = roomList.filter(r => !set.has(r.job));
+      if (here) {
+        const to = next && !set.has(next) && !goneJobs.has(next) ? next : '';
+        switchRoom(to);
+        moved = !!to;
+        // A list without next would jump to another room at once; the refresh brings next in.
+        if (!to || rest.some(r => r.job === to)) renderRooms(rest);
+      } else renderRooms(rest);
+    }
+    if (dropped) tell(t('보내지 못한 요청의 재시도를 멈췄습니다. 방이 닫히거나 삭제됐습니다.', 'Stopped retrying an unsent request: its room was closed or deleted.'));
+    controls();
+    return moved;
+  }
+
+  // Called by fleet.js after a room was deleted for good. next: the main room to show instead
+  // when the deleted room is on screen (empty otherwise).
+  function roomDeleted(gone, next = '') {
+    if (typeof gone !== 'string' || !gone) return false;
+    const moved = retireRooms([gone], 'room', typeof next === 'string' ? next : '');
+    refresh(true);
+    return moved;
+  }
+
+  // Called by fleet.js when the owner closes, deletes, renames, reopens or adds back a project in the chooser.
+  // The chooser stays as it is (never hidden here); fleet.js reloads its own PC list. Rooms of a
+  // closed or deleted project stop being send targets, and the room on screen moves off them.
+  const PROJECT_ACTIONS = new Set(['close', 'delete', 'rename', 'reopen', 'restore']);
+  function projectChanged(hostId, projectId, action) {
+    if (!csrf || typeof hostId !== 'string' || !hostId || typeof projectId !== 'string' || !projectId || !PROJECT_ACTIONS.has(action))
+      return Promise.resolve();
+    if (action === 'close' || action === 'delete') {
+      const key = projectOf(hostId, projectId);
+      const jobs = [...jobProjects].filter(([, p]) => p === key).map(([j]) => j);
+      if (room && room.hostId === hostId && room.projectId === projectId && !jobs.includes(job)) jobs.push(job);
+      // A lead's room is only closed with the project: it may be opened again.
+      const kept = action === 'close' ? jobs : jobs.filter(j => (roomList.find(r => r.job === j) ?? (j === job ? room : null))?.cli === true);
+      for (const j of kept) if (action === 'delete') jobProjects.delete(j);
+      if (kept.length) retireRooms(kept, 'closed');
+      const gone = jobs.filter(j => !kept.includes(j));
+      if (gone.length) retireRooms(gone, 'project');
+    }
+    // Quietly: the chooser shows its own outcome; the room list and labels follow.
+    return refresh();
+  }
+
+  const fleetContext = {
+    request: (path, payload, controller) => request(path, payload, controller),
+    get picks() { return picks; },
+    open: openRoom,
+    select(id) {
+      const target = record.targetOf(id);
+      // Only a PC agent, for its preset.
+      if (!target || target.disabled || people.infoOf(target).kind === 'dot' || busy || now.pending || drafts.mode() !== 'send') return;
+      now.draft.dot = null;
+      now.draft.selected.add(id);
+      recipients.paint();
+      controls();
+    },
+    changed() {
+      window.madangPermissions.paint();
+      inbox.paint();
+      inbox.labelRooms();
+      recipients.paint();
+      controls();
+    },
+    tell,
+    expired: () => signedOut(expired),
+    blocked: () => busy || !!now.pending,
+    hasRooms: () => roomList.length > 0,
+    // Room management (fleet.js): reload the room list after a change, and who may close or reopen rooms.
+    refreshRooms: () => refresh(true),
+    // What waits for the owner in a room, in words (the open rooms of the chooser).
+    waiting(id) {
+      const a = inbox.attentionOf(roomList.find(r => r.job === id));
+      return { total: a.total, text: inbox.INBOX_KINDS.filter(([k]) => a[k]).map(([k, , short]) => short + a[k]).join(' · ') };
+    },
+    canManageRooms: () => access.approver(),
+    historyOpen: timeline.historyOpen,
+    roomDeleted,
+    projectChanged
+  };
+
+  // Full history (history.js, loaded before this script): reads every stored room, sends no room mail,
+  // approvers only. Reached through window.madangHistory so a page without it keeps working.
+  const historyContext = {
+    request: (path, payload, controller) => request(path, payload || null, controller),
+    approver: () => access.reads() && access.approver(),
+    expired: () => signedOut(expired),
+    // An open room seen in history: straight to it.
+    openRoom(id) {
+      if (stillSending()) return;
+      goRoom(id);
+      refresh(true);
+      fleet.leave();
+    },
+    isOpen: id => cut || roomList.some(r => r.job === id),
+    // A console room seen in history is managed in Projects and rooms: open it there, then its room list.
+    manageRoom(room) {
+      window.madangHistory?.hide?.();
+      if (typeof room === 'string' && roomList.some(r => r.job === room)) {
+        inbox.arriveAt(room, 'manage');
+        if (openRoom(room)) return true;
+        inbox.arriveAt(room, '');
+      }
+      // A closed room is not in the open list: the project chooser lists it under its project.
+      fleet.show?.();
+      if (fleet.showing?.() !== true) $('projects-toggle')?.click();
+      return true;
+    }
+  };
+
+  // mark: that of this sign-in, so that the next one is seen to be another; '' after signing out.
+  function noteIn(mark) {
+    try { mark ? localStorage.setItem(IN, mark) : localStorage.removeItem(IN); } catch { /* No storage. */ }
+  }
+  function showApp() {
+    password.value = '';
+    setText(loginMsg, '');
+    boot.hidden = login.hidden = true;
+    app.hidden = false;
+    // Its own line while the rooms are on their way; the list takes its place.
+    if (!listed) rooms.replaceChildren(new Option(t('방을 불러오는 중…', 'Loading rooms…'), ''));
+    if (!wantedJob) { wantedJob = hashJob(); wantedTask = hashTask(); }
+    fleet.start(fleetContext);
+    window.madangHistory?.start(historyContext);
+    trust?.resume();
+  }
+
+  // Drop everything the signed-in page holds: rooms, drafts, pending retries, open dialogs and access.
+  function clearApp() {
+    reader.clear();
+    fleet.stop();
+    window.madangHistory?.stop();
+    $('passkey-offer').hidden = true;
+    csrf = '';
+    compose.clear();
+    switchRoom('');
+    drafts.clear();
+    goneJobs.clear();
+    jobProjects.clear();
+    rooms.replaceChildren();
+    roomList = [];
+    listed = false;
+    cut = false;
+    beyond = '';
+    inbox.clear();
+    participants.clear();
+    recipients.clear();
+    workers.clear();
+    timeline.clear();
+    tasks.clear();
+    password.value = '';
+    security.clear();
+    for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
+    access.clear();
+    app.hidden = true;
+  }
+
+  function showLogin() {
+    boot.hidden = true;
+    login.hidden = false;
+  }
+  function signedOut(message) {
+    if (message !== expired) noteIn('');
+    clearApp();
+    trust?.exit();
+    showLogin();
+    tell(message);
+  }
+
+  // ---------- registration ----------
+
+  trust?.bind({
+    request, csrf: () => csrf, accepts: () => !!csrf && access.givesMore(), ask: confirmAction, tell,
+    expired: () => signedOut(expired), leave: signedOut
+  });
+
+  // Show the registration screen for a signed-in browser that is not registered (any more).
+  function enterTrust(reason) {
+    boot.hidden = login.hidden = true;
+    app.hidden = true;
+    tell('');
+    const link = invite;
+    invite = '';
+    if (!trust || !trust.enter({ reason, invite: link, approved: trustApproved, leave: trustLeave })) {
+      signedOut(t('이 브라우저는 등록이 필요합니다. 페이지를 새로고침한 뒤 다시 로그인하세요.',
+        'This browser needs to be registered. Refresh the page and sign in again.'));
+    }
+  }
+
+  async function trustApproved() {
+    await loadSession();
+    showApp();
+    controls();
+    // On a phone the passkey also gives the confirmations from now on.
+    $('passkey-offer').hidden = !(phone && passkeys && access.approver());
+    const level = access.name();
+    tell(t('이 브라우저를 등록했습니다 · 권한: ' + (level || '기본') + '. 방에 보낸 내용은 참여자 모두가 볼 수 있습니다.',
+      'This browser is registered · access: ' + (level || 'default') + '. Everything sent to a room is visible to everyone in it.'));
+    refresh();
+  }
+
+  // Leaving the registration screen signs out on the server first, so a later sign-in is not undone.
+  async function trustLeave(message, signOut) {
+    if (!signOut) return signedOut(message); // Expired polls must not log out a session opened by another tab.
+    let confirmed = true;
+    try {
+      await request('auth/logout', {}, undefined, '');
+    } catch (err) {
+      confirmed = err.status === 401;
+    }
+    signedOut(confirmed ? message : message + t(' 서버에서 로그아웃을 확인하지 못했습니다. 연결 상태를 확인하세요.',
+      ' Sign-out could not be confirmed on the server. Check your connection.'));
+  }
+
+  // A request found this browser unapproved or its key unusable while the console was open.
+  function deviceLost(code) {
+    if (!csrf) return;
+    if (code === 'device_pending' && trust) {
+      clearApp();
+      enterTrust('revoked');
+    } else {
+      signedOut(deviceText(code) || expired);
+    }
+  }
+
+  function setupArrived() {
+    // A link opened in a tab that already shows the registration screen registers it now; a registered one does not need it.
+    if (invite && trust?.active()) trust.invite(invite);
+    if (invite && (csrf || trust?.active())) invite = '';
+    if (setupLink) security.takeToken(setupLink);
+    setupLink = '';
+    if (!security.openSetup() && setupBad) tell(t('설정 링크가 올바르지 않습니다. ', 'The setup link is not valid. ') + setupCommand);
+    setupBad = false;
+  }
+  window.addEventListener('hashchange', () => {
+    if (takeSetup()) return setupArrived();
+    // Back, Forward or an edited address naming another room, or this one while another is still being looked for.
+    const want = hashJob(), task = hashTask(), here = want === job, there = here && task === (now.watch?.id || '');
+    if (!csrf || !want || there && !wantedJob) return;
+    if (stillSending()) return writeHash();
+    window.madangHistory?.hide?.();
+    fleet.hide(false);
+    goRoom(want, task);
+    if (here && !there) timeline.openTask(task);
+    else refresh(true);
+  });
+
+  // Each screen has its own field, and only one of them shows. Followed as a link it would replace the room in the address.
+  document.querySelector('.skip').addEventListener('click', event => {
+    event.preventDefault();
+    ['body', 'password', 'trust-name', 'trust-title', 'project-filter'].map($).find(el => el.offsetParent)?.focus();
+  });
+
+  controls();
+  setupArrived();
+  // A browser that was not signed in has nothing to wait for.
+  if (!wasIn || busy) showLogin();
+  if (!busy) signin.authenticate();
+}

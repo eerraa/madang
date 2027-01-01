@@ -1,0 +1,49 @@
+// Opening the console on a phone: its address, also as a QR code.
+function createPhone({ dom, now }) {
+  const { t, $, setText, openDialog } = dom;
+
+  const LOOPBACK = /^(localhost|.+\.localhost|127(\.\d{1,3}){3}|\[::1\]|::1)$/i.test(location.hostname);
+
+  const mobile = $('mobile');
+  if (mobile) {
+    const url = location.origin + '/console', note = $('mobile-msg'), share = $('mobile-share');
+    share.hidden = typeof navigator.share !== 'function';
+    const mNote = (message, tone = 'error') => {
+      note.dataset.tone = tone;
+      setText(note, message);
+    };
+    // A phone cannot reach a loopback address, so a QR from here would only fail.
+    $('mobile-open').hidden = LOOPBACK;
+    $('mobile-open').addEventListener('click', () => {
+      if (!now.ctx || mobile.open || LOOPBACK || openDialog()) return;
+      // window.madangAccess is set where browsers are registered.
+      setText($('mobile-lede'), t('휴대폰 카메라로 QR을 찍어 이 콘솔을 열고 로그인하세요.', 'Scan the QR code with the phone camera, open this console and sign in.') +
+        (window.madangAccess ? t(' 휴대폰은 처음 한 번만 등록합니다. 휴대폰에 나온 번호 여섯 자리를 이 PC 설정이나 이 콘솔의 ‘브라우저와 휴대폰’에서 확인하고 허용하세요.',
+          ' The phone is registered once: compare its six digits in This PC settings or in ‘Browsers and phones’ in this console, and allow it.') : ''));
+      setText($('mobile-url'), url);
+      mNote('');
+      window.madangQR($('qr-canvas'), url);
+      mobile.showModal();
+      $('mobile-copy').focus();
+    });
+    $('mobile-close').addEventListener('click', () => mobile.close());
+    $('mobile-copy').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(url);
+        mNote(t('주소를 복사했습니다.', 'Address copied.'), 'ok');
+      } catch {
+        window.getSelection().selectAllChildren($('mobile-url'));
+        mNote(t('자동 복사가 막혀 있습니다. 선택된 주소를 직접 복사하세요.', 'Automatic copying is blocked. Copy the selected address yourself.'));
+      }
+    });
+    share.addEventListener('click', async () => {
+      try {
+        await navigator.share({ title: t('마당 콘솔', 'madang console'), url });
+      } catch { /* the owner closed the share sheet */ }
+    });
+  }
+
+  function closeMobile() { if (mobile?.open) mobile.close(); }
+
+  return { close: closeMobile };
+}

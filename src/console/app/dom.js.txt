@@ -1,0 +1,79 @@
+// The page's helpers and the console's own: more texts and times, and lists that say what they are when empty.
+function createDom({ page }) {
+  const { EN, t, LOCALE, hourTime, text } = page;
+  const localize = rows => rows.map(([key, ko, en]) => [key, t(ko, en)]);
+  // A bare error code the server sends (e.g. dot_role_incompatible) as a sentence that says where to fix it (errors.js).
+  const codeText = code => {
+    if (typeof code !== 'string' || !/^[a-z_]{3,40}$/.test(code) || typeof window.madangErrorCode !== 'function') return '';
+    try { return window.madangErrorCode(code) || ''; } catch { return ''; }
+  };
+  const date = new Intl.DateTimeFormat(LOCALE, {
+    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
+  });
+  // The day is left out for today; it stays on hover.
+  const shortDate = at => (new Date(at).toDateString() === new Date().toDateString() ? hourTime : date).format(at);
+  const preview = (value, max = 100) => {
+    const text = value.trim().replace(/\s+/g, ' ');
+    return text.length > max ? text.slice(0, max) + '…' : text;
+  };
+  // Texts that open with the same words would all look the same when cut: such a one starts at the word where it parts from the others.
+  const previewAmong = (value, others, max) => {
+    const [text, ...rest] = [value, ...others].map(v => v.trim().replace(/\s+/g, ' '));
+    if (text.length <= max) return text;
+    let at = 0;
+    for (const other of rest) {
+      if (other === text || other.slice(0, max) !== text.slice(0, max)) continue;
+      let i = max;
+      while (i < text.length && text[i] === other[i]) i++;
+      at = Math.max(at, i);
+    }
+    return at && at < text.length ? '… ' + preview(text.slice(text.lastIndexOf(' ', at) + 1), max) : preview(text, max);
+  };
+
+  // empty: what the list says without items.
+  function sync(parent, items, key, make, update, empty) {
+    if (empty !== undefined) {
+      if (!items.length) {
+        if (parent.childElementCount || parent.textContent !== empty) parent.textContent = empty;
+        return;
+      }
+      if (!parent.childElementCount) parent.replaceChildren();
+    }
+    page.sync(parent, items, make, update, key);
+  }
+  const button = onClick => page.button('', undefined, onClick);
+  // A line that opens to more lines, at the end of parent. Without any it is not there. What the owner opened stays open.
+  function foldedLines(parent, line, rows) {
+    let box = parent.querySelector(':scope > .folded-lines');
+    if (!rows.length) return void box?.remove();
+    if (!box) {
+      box = page.create('details', 'folded-lines');
+      box.append(page.create('summary'), page.create('ul'));
+      parent.append(box);
+    }
+    page.setText(box.firstChild, line);
+    sync(box.lastChild, rows.map((text, at) => ({ text, at })), x => x.at, () => page.create('li'), (li, x) => page.setText(li, x.text));
+  }
+
+  const relative = typeof Intl.RelativeTimeFormat === 'function' ? new Intl.RelativeTimeFormat(LOCALE, { numeric: 'auto', style: 'short' }) : null;
+  function ago(at) {
+    if (!Number.isFinite(at) || at <= 0) return '';
+    const seconds = Math.round((at - Date.now()) / 1000);
+    if (!relative || Math.abs(seconds) > 7 * 86400) return date.format(at);
+    for (const [unit, size] of [['day', 86400], ['hour', 3600], ['minute', 60]]) {
+      if (Math.abs(seconds) >= size) return relative.format(Math.round(seconds / size), unit);
+    }
+    return t('방금', 'just now');
+  }
+  const clock = ms => new Date(ms).toLocaleTimeString(EN ? 'en' : 'ko', { hour: '2-digit', minute: '2-digit' });
+  const short = (v, max = 80) => text(v, max);
+  const stamp = v => {
+    const n = typeof v === 'string' ? Date.parse(v) : Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const passkeys = window.madangPasskeys === true;
+
+  return {
+    ...page, localize, codeText, date, shortDate, preview, previewAmong, sync, button, foldedLines, ago, clock, phone: page.phone(), short, stamp, passkeys
+  };
+}

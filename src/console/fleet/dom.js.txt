@@ -1,0 +1,92 @@
+// The page's helpers and the chooser's own: comparing names, icons, and the frame of a sheet.
+function createDom({ page }) {
+  const { t, serverText, create, button } = page;
+  const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' });
+
+  function option(value, label) {
+    const node = create('option', '', label);
+    node.value = value;
+    return node;
+  }
+  // Rebuild a select's options only when they really change, so focus and open pickers survive polls.
+  function fill(select, pairs) {
+    const sig = JSON.stringify(pairs);
+    if (select.dataset.sig === sig) return;
+    select.dataset.sig = sig;
+    select.replaceChildren(...pairs.map(([value, label]) => option(value, label)));
+  }
+  const fold = value => value.normalize('NFKC').toLocaleLowerCase('ko').replace(/\s+/g, ' ').trim();
+  const hangul = value => /[ㄱ-힣]/.test(value);
+  const finePointer = () => window.matchMedia?.('(pointer: fine)').matches === true;
+  const openDialog = () => document.querySelector('dialog[open]');
+
+  function randomId() {
+    const bytes = crypto.getRandomValues(new Uint8Array(10));
+    let out = 'p';
+    for (const b of bytes) out += 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36];
+    return out;
+  }
+
+  // Prefer the server's own Korean message; otherwise say what the status means.
+  function explain(err, fallback) {
+    if (err?.status === 0 || err?.name === 'AbortError' || err instanceof TypeError)
+      return t('연결이 끊겼습니다. 연결 상태를 확인하고 다시 시도하세요.', 'The connection dropped. Check the connection and try again.');
+    if (err?.status === 429) return t('시도가 너무 많습니다. 잠시 후 다시 시도하세요.', 'Too many attempts. Wait a moment and try again.');
+    if (typeof err?.message === 'string' && hangul(err.message)) return serverText(err.message);
+    return fallback;
+  }
+  const matches = (q, ...values) => values.some(v => fold(v).includes(q));
+
+  // ---------- sheets ----------
+  // A sheet is built on first use, so index.html needs no markup for it.
+
+  const CLOSE_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+  const FOLDER_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4.2l2 2h8.8A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>';
+  const UP_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const MORE_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg>';
+  const LOCK_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><rect x="5" y="10.5" width="14" height="9.5" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
+
+  function uuid() {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+    return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+  }
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  function makeSheet(id, asForm) {
+    const dialog = create('dialog', 'fleet-sheet');
+    dialog.id = id;
+    dialog.setAttribute('aria-labelledby', id + '-title');
+    dialog.setAttribute('aria-describedby', id + '-lede');
+    const shell = create(asForm ? 'form' : 'div', 'sheet sheet-wide');
+    if (asForm) shell.noValidate = true;
+    const head = create('header', 'sheet-head');
+    const title = create('h2');
+    title.id = id + '-title';
+    const close = button('icon');
+    close.innerHTML = CLOSE_ICON;
+    close.setAttribute('aria-label', t('닫기', 'Close'));
+    close.title = t('닫기', 'Close');
+    close.addEventListener('click', () => dialog.close());
+    head.append(title, close);
+    const scroll = create('div', 'sheet-scroll');
+    const body = create('div', 'sheet-body');
+    const lede = create('p', 'lede');
+    lede.id = id + '-lede';
+    body.append(lede);
+    scroll.append(body);
+    const foot = create('footer', 'sheet-foot');
+    shell.append(head, scroll, foot);
+    dialog.append(shell);
+    document.body.append(dialog);
+    return { dialog, shell, title, lede, body, foot, close };
+  }
+
+  return {
+    ...page, collator, option, fill, fold, finePointer, openDialog, randomId, explain, matches, FOLDER_ICON, UP_ICON, MORE_ICON, LOCK_ICON,
+    uuid, sleep, makeSheet
+  };
+}

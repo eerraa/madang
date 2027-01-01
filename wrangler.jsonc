@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // The values of your own deployment (name, KV namespace id, PUBLIC_ORIGIN) go either here or in
+  // wrangler.local.json, which is not tracked and which wr.sh merges over this file.
+  "name": "madang",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "workers_dev": true,
+  "durable_objects": { "bindings": [{ "name": "MAILBOX", "class_name": "Mailbox" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mailbox"] }],
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "<your KV namespace id>" }],
+  "observability": { "enabled": true },
+  "vars": {
+    // The origin the Worker is served from, e.g. your workers.dev origin. Set it before the first deploy.
+    "PUBLIC_ORIGIN": "https://madang.<your-subdomain>.workers.dev",
+    "ALLOWED_CLIENT_DOMAINS": "chatgpt.com,openai.com",
+    "CALLBACK_HOSTS": "connectors.api.openai.com",
+    "DOT_LABELS": "",
+    "DCR_ENABLED": "0",
+    "CONSOLE_ENABLED": "0",
+    "DEV_MODE": "0"
+  }
+  // Secrets (wrangler secret put): OWNER_PASSPHRASE, PC_KEY. This PC settings also puts OWNER_KEY, the public key of the PC
+  // that owns the server; without it the master password is the only way in (docs/console.md, Servers without the Windows app).
+}

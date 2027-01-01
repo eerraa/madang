@@ -1,0 +1,109 @@
+// Choosing a model and an effort, and whether a tool still offers them.
+function createPicker({ dom, words, read }) {
+  const { t, create, setAttr, fill } = dom;
+  const { isEffort, effortName, sortEfforts } = words;
+  const { isModel, effortsFor, defaultEffort } = read;
+
+  // A model id must start with a letter or digit, so this can never collide with one.
+  const MANUAL = '__manual__';
+
+  function makePicker() {
+    const wrap = create('div', 'picker');
+    const modelWrap = create('label', 'pick pick-model');
+    const model = create('select');
+    modelWrap.append(create('span', 'pick-label', t('모델', 'Model')), model);
+    const effortWrap = create('label', 'pick pick-effort');
+    const effort = create('select');
+    effortWrap.append(create('span', 'pick-label', t('추론 수준', 'Reasoning level')), effort);
+    const manual = create('input', 'pick-manual');
+    manual.type = 'text';
+    manual.maxLength = 120;
+    manual.spellcheck = false;
+    manual.autocomplete = 'off';
+    manual.placeholder = t('모델 ID 직접 입력', 'Enter a model ID');
+    manual.setAttribute('autocapitalize', 'off');
+    manual.setAttribute('autocorrect', 'off');
+    manual.setAttribute('enterkeyhint', 'done');
+    manual.hidden = true;
+    wrap.append(modelWrap, effortWrap, manual);
+    const picker = { wrap, model, effort, manual, provider: null, onchange: null };
+    // Switching models never carries a level the new model does not offer; it falls back to default.
+    const recheck = () => {
+      const value = readPicker(picker);
+      if (picker.provider && value.effort && !effortsFor(picker.provider, value.model).includes(value.effort))
+        effort.value = '';
+    };
+    model.addEventListener('change', () => {
+      const typed = model.value === MANUAL;
+      manual.hidden = !typed;
+      recheck();
+      picker.onchange?.();
+      if (typed) manual.focus();
+    });
+    manual.addEventListener('input', () => picker.onchange?.());
+    manual.addEventListener('change', () => {
+      const before = effort.value;
+      recheck();
+      if (effort.value !== before) picker.onchange?.();
+    });
+    effort.addEventListener('change', () => picker.onchange?.());
+    return picker;
+  }
+
+  function readPicker(picker) {
+    const manual = picker.model.value === MANUAL;
+    return { manual, model: manual ? picker.manual.value.trim() : picker.model.value, effort: picker.effort.value };
+  }
+
+  // value: { model, effort, manual }. A model outside the provider's list is shown as a manual entry,
+  // an effort outside the chosen model's levels is kept visible and flagged instead of being dropped.
+  function setPicker(picker, provider, value, disabled, name) {
+    picker.provider = provider;
+    const models = provider?.models || [];
+    const efforts = effortsFor(provider, value.model);
+    const manual = value.manual || (!!value.model && !models.includes(value.model));
+    const extra = value.effort && !efforts.includes(value.effort) ? value.effort : '';
+    const baseModel = provider?.model || provider?.defaultModel || '';
+    fill(picker.model, [
+      ['', baseModel ? t('기본값 · ', 'Default · ') + baseModel : t('기본값', 'Default')],
+      ...models.map(m => [m, m]),
+      [MANUAL, t('직접 입력…', 'Enter manually…')]
+    ]);
+    fill(picker.effort, [
+      ['', defaultEffort(provider, efforts)],
+      ...sortEfforts(extra ? [...efforts, extra] : efforts)
+        .map(e => [e, effortName(e) + (e === extra && provider ? t(' · 지원 안 함', ' · not supported') : '')])
+    ]);
+    const shown = manual ? MANUAL : value.model;
+    if (picker.model.value !== shown) picker.model.value = shown;
+    picker.manual.hidden = !manual;
+    if (manual && picker.manual.value.trim() !== value.model) picker.manual.value = value.model;
+    if (picker.effort.value !== value.effort) picker.effort.value = value.effort;
+    if (picker.model.disabled !== disabled) picker.model.disabled = disabled;
+    if (picker.manual.disabled !== disabled) picker.manual.disabled = disabled;
+    const effortOff = disabled || (!efforts.length && !extra);
+    if (picker.effort.disabled !== effortOff) picker.effort.disabled = effortOff;
+    const suffix = name ? ' · ' + name : '';
+    setAttr(picker.model, 'aria-label', t('모델', 'Model') + suffix);
+    setAttr(picker.effort, 'aria-label', t('추론 수준', 'Reasoning level') + suffix);
+    setAttr(picker.manual, 'aria-label', t('모델 ID 직접 입력', 'Enter a model ID') + suffix);
+    setAttr(picker.manual, 'aria-invalid', manual && value.model && !isModel(value.model) ? 'true' : null);
+  }
+
+  function issue(value, provider) {
+    if (value.manual && !value.model) return t('모델 ID를 입력하거나 기본값을 고르세요.', 'Enter a model ID or choose the default.');
+    if (value.model && !isModel(value.model))
+      return t('모델 ID는 영문이나 숫자로 시작하고 영문·숫자와 . _ : / @ + - 만 쓸 수 있습니다. (120자 이내)', 'A model ID starts with a letter or digit and uses only letters, digits and . _ : / @ + - (up to 120 characters).');
+    if (value.effort && !isEffort(value.effort)) return t('알 수 없는 추론 수준입니다.', 'Unknown reasoning level.');
+    return effortIssue(value, provider);
+  }
+  function effortIssue(value, provider) {
+    if (!value.effort || !provider) return '';
+    const allowed = effortsFor(provider, value.model);
+    if (allowed.includes(value.effort)) return '';
+    return allowed.length ? t('이 모델이 지원하지 않는 추론 수준(' + effortName(value.effort) + ')입니다. 다른 수준을 고르세요.', 'This model does not support the reasoning level ' + effortName(value.effort) + '. Choose another level.')
+      : t('이 모델은 추론 수준을 고를 수 없습니다. 기본값을 쓰세요.', 'This model has no selectable reasoning level. Use the default.');
+  }
+
+  return { makePicker, readPicker, setPicker, issue, effortIssue };
+}

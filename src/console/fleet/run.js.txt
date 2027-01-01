@@ -1,0 +1,42 @@
+// Model, effort and live progress of a task, on the cards of the history.
+function createRun({ dom, words, read }) {
+  const { t, pcText, create, setText, setAttr } = dom;
+  const { isEffort, effortName, effortLabel } = words;
+  const { isModel } = read;
+
+  // Task states in which a progress line is still current.
+  const RUNNING = new Set([
+    'awaiting', 'started', 'claimed', 'uncertain', 'queued', 'sent', 'delivered', 'webhook', 'pc_wait', 'blocked', 'question'
+  ]);
+
+  function makeRun() {
+    const run = create('div', 'run');
+    const model = create('span', 'run-chip run-model'), effort = create('span', 'run-chip run-effort');
+    const progress = create('span', 'run-progress');
+    const live = create('span', 'pulse');
+    live.setAttribute('aria-hidden', 'true');
+    const progressText = create('span');
+    progress.append(live, progressText);
+    run.append(model, effort, progress);
+    run.parts = { model, effort, progress, progressText };
+    return run;
+  }
+  function paintRun(run, m) {
+    const p = run.parts;
+    const model = isModel(m.model) ? m.model : '';
+    const effort = isEffort(m.effort) ? m.effort : '';
+    const progress = typeof m.progress === 'string' ? pcText(m.progress.trim()).replace(/\s+/g, ' ').slice(0, 240) : '';
+    const live = !!progress && RUNNING.has(String(m.state || '').toLowerCase());
+    setText(p.model, model ? t('모델 ', 'Model ') + model : '');
+    p.model.hidden = !model;
+    setText(p.effort, effort ? t('추론 ', 'Reasoning ') + effortLabel(effort) : '');
+    p.effort.hidden = !effort;
+    setAttr(p.effort, 'title', effort ? t('추론 수준 · ', 'Reasoning level · ') + effortName(effort) : null);
+    setText(p.progressText, progress ? (live ? t('진행 · ', 'Progress · ') : t('마지막 진행 · ', 'Last progress · ')) + progress : '');
+    p.progress.hidden = !progress;
+    p.progress.dataset.live = String(live);
+    run.hidden = !model && !effort && !progress;
+  }
+
+  return { makeRun, paintRun };
+}

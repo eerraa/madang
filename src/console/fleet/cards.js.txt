@@ -1,0 +1,259 @@
+// A PC in the chooser: its tools, project cards and closed projects.
+function createCards({ dom, words, pcs, roomlist, now, paintChooser, openProject, openRooms, openFolders, openProjectSheet }) {
+  const { t, collator, create, setText, setAttr, button, sync, matches, FOLDER_ICON, MORE_ICON, toolName } = dom;
+  const { isWorkspace, workspaceSub } = words;
+  const { projectNames, projectTrails, projectKey } = pcs;
+  const { roomInfo, namedRooms, defaultJob, recentFor, canManage } = roomlist;
+
+  const closedOpen = new Set(); // hosts whose ‘Closed projects’ list is unfolded
+
+  function makeHost(h) {
+    const section = create('section', 'host');
+    const head = create('header', 'host-head');
+    const live = create('span', 'live');
+    live.setAttribute('aria-hidden', 'true');
+    const title = create('h2', 'host-name');
+    title.id = 'host-' + h.id;
+    const meta = create('span', 'host-meta');
+    const browse = button('quiet host-browse');
+    browse.innerHTML = FOLDER_ICON;
+    browse.append(create('span', '', t('프로젝트 추가', 'Add project')));
+    browse.setAttribute('aria-haspopup', 'dialog');
+    browse.addEventListener('click', () => section.item && openFolders(section.item, browse));
+    head.append(live, title, meta, browse);
+    const perm = create('p', 'host-perm'), permName = create('strong'), permMeaning = create('span');
+    perm.append(t('PC 권한: ', 'PC permission: '), permName, permMeaning);
+    perm.title = t('그 PC의 ', 'Changed on that PC, in ') + window.madangPlaces.permissions.text + t('에서 바꿉니다.', '.');
+    const tools = create('ul', 'host-tools');
+    tools.setAttribute('aria-label', t(h.title + '에서 쓸 수 있는 도구', 'Tools available on ' + h.title));
+    // Work without a folder is no project: its card stands above theirs.
+    const free = create('div', 'project-grid');
+    const sub = create('h3', 'host-sub', t('프로젝트(폴더)', 'Projects (folders)'));
+    sub.id = title.id + '-projects';
+    const grid = create('div', 'project-grid');
+    grid.setAttribute('role', 'group');
+    grid.setAttribute('aria-labelledby', title.id + ' ' + sub.id);
+    const none = create('p', 'hint host-none');
+    section.setAttribute('aria-labelledby', title.id);
+    const closed = makeHostClosed(h);
+    section.append(head, perm, tools, free, sub, grid, none, closed.box);
+    section.parts = { title, meta, permName, permMeaning, tools, free, sub, grid, none, browse, closed };
+    return section;
+  }
+
+  function makeTool() {
+    const li = create('li', 'tool');
+    li.append(create('span', 'tool-name'), create('span', 'tool-meta'));
+    return li;
+  }
+  function updateTool(li, p) {
+    setText(li.firstChild, p.name);
+    // The tool's name only when it adds something: a provider named just ‘Codex’ reads once, not ‘Codex Codex’.
+    const bits = p.name === toolName(p.kind) ? [] : [toolName(p.kind)];
+    if (p.model) bits.push(p.model);
+    if (!p.available) bits.push(t('사용 불가', 'Unavailable'));
+    const meta = bits.filter(Boolean).join(' · ');
+    setText(li.lastChild, meta);
+    li.lastChild.hidden = !meta;
+    li.dataset.available = String(p.available);
+  }
+
+  // Each card opens the main room of its project, lists its rooms and offers one project action.
+  function makeProject() {
+    const cell = create('div', 'project-cell');
+    const b = button('project');
+    const name = create('span', 'project-name'), id = create('span', 'project-id'), nopc = create('span', 'project-nopc'), open = create('span', 'project-open');
+    const go = create('span', 'project-go');
+    go.setAttribute('aria-hidden', 'true');
+    setText(nopc, t('이 PC의 에이전트에는 허용되지 않은 폴더', 'Folder not allowed for this PC’s agents'));
+    b.append(name, id, nopc, open, go);
+    b.addEventListener('click', () => cell.item && openProject(cell.item.host, cell.item.project));
+    const more = button('project-rooms');
+    more.setAttribute('aria-haspopup', 'dialog');
+    const moreLabel = create('span', 'project-rooms-label', t('방', 'Rooms')), moreCount = create('span', 'project-rooms-count');
+    more.append(moreLabel, moreCount);
+    more.addEventListener('click', () => cell.item && openRooms(cell.item.host, cell.item.project, more));
+    const manage = button('project-more');
+    manage.innerHTML = MORE_ICON;
+    manage.setAttribute('aria-haspopup', 'dialog');
+    manage.title = t('프로젝트 관리', 'Manage project');
+    manage.addEventListener('click', () => cell.item && openProjectSheet(cell.item.host, cell.item.project, 'menu', manage));
+    cell.append(b, more, manage);
+    cell.parts = { b, name, id, nopc, open, more, moreLabel, moreCount, manage };
+    return cell;
+  }
+  function updateProject(cell, item) {
+    cell.item = item;
+    const { host, project, recent } = item;
+    const { b, more } = cell.parts;
+    setText(cell.parts.name, project.name);
+    // A folder opened here shows where it sits on the PC, by name. A raw id shows only to tell apart two projects of the same name.
+    const folderFree = isWorkspace(project.id);
+    const sub = folderFree ? workspaceSub() : project.folder ? project.trail || '' : item.twin && project.id !== project.name ? project.id : '';
+    setAttr(b, 'aria-description', folderFree ? sub : null);
+    setText(cell.parts.id, sub);
+    cell.parts.id.hidden = !sub;
+    cell.parts.id.dataset.trail = String(!!project.folder);
+    cell.parts.id.classList.toggle('project-description', folderFree);
+    cell.parts.nopc.hidden = !project.noPc;
+    setAttr(cell.parts.nopc, 'title', project.noPc ? t('리드가 여기서 방을 만들어 생긴 프로젝트입니다. ChatGPT Dot은 일할 수 있습니다. 이 PC의 에이전트도 쓰려면 그 PC의 ‘이 PC 설정’에서 폴더를 추가하세요.', 'A lead’s room made this project. ChatGPT Dots can work here. To use this PC’s agents too, add the folder in This PC settings there.') : null);
+    // A device that may only view makes no room.
+    const view = window.madangAccess === 'view', open = view && !defaultJob(host.id, project.id) ? t('아직 열린 방 없음', 'No room is open yet') : t('기본 방 열기', 'Open main room');
+    setText(cell.parts.open, open);
+    const key = host.id + '/' + project.id;
+    const mine = now.opening === key;
+    if (b.disabled !== !!now.opening) b.disabled = !!now.opening;
+    setAttr(b, 'aria-busy', mine ? 'true' : null);
+    setAttr(b, 'aria-label', project.name + ' · ' + open + ' · ' + host.title + (host.online ? '' : t(' · 오프라인', ' · offline')) +
+      (project.noPc ? ' · ' + cell.parts.nopc.textContent : '') +
+      (recent ? t(' · 이 브라우저에서 연 적 있음', ' · opened in this browser before') : '') + (mine ? t(' · 여는 중', ' · opening') : ''));
+    const named = namedRooms(host.id, project.id).length;
+    setText(cell.parts.moreLabel, named ? t('방', 'Rooms') : t('새 방', 'New room'));
+    setText(cell.parts.moreCount, named ? String(named + 1) : '');
+    cell.parts.moreCount.hidden = !named;
+    if (more.disabled !== !!now.opening) more.disabled = !!now.opening;
+    more.hidden = view && !named;
+    const orNew = view ? '' : t(' · 새 방 만들기', ' · create a new room');
+    setAttr(more, 'aria-label', project.name + ' · ' + host.title + ' · ' + (named ? t('방 ' + (named + 1) + '개 보기', 'View ' + (named + 1) + ' rooms') + orNew : t('새 방 만들기 · 이름을 붙여 방을 하나 더 엽니다', 'Create a new room · opens one more named room')));
+    setAttr(more, 'title', named ? t('방 고르기', 'Choose a room') + orNew : t('이름을 붙여 방을 하나 더 만들기', 'Create one more named room'));
+    const { manage } = cell.parts;
+    manage.hidden = folderFree || !canManage();
+    if (manage.disabled !== !!now.opening) manage.disabled = !!now.opening;
+    setAttr(manage, 'aria-label', t('‘' + project.name + '’ 프로젝트 관리 · ' + host.title + ' · 이름 바꾸기, 닫기, 삭제', 'Manage project ‘' + project.name + '’ · ' + host.title + ' · rename, close, delete'));
+  }
+
+  function updateHost(section, h, q) {
+    const p = section.parts, view = window.madangAccess === 'view', other = !view && h.permission === 'access' && !canManage();
+    section.item = h;
+    // A device that may only view opens no folder. With full access the folders are those of the whole PC: the server lists them to an approving device only.
+    p.browse.hidden = view || other;
+    section.dataset.online = String(h.online);
+    setAttr(p.browse, 'aria-label', t(h.title + '에 프로젝트 추가 · 폴더 찾아보기', 'Add a project on ' + h.title + ' · browse its folders') + (h.online ? '' : t(' · 오프라인', ' · offline')));
+    setAttr(p.browse, 'title', t('이 PC의 폴더 하나를 프로젝트로 엽니다', 'Open a folder of this PC as a project'));
+    setText(p.title, h.title);
+    // The PC id shows only when another PC has the same name.
+    const ownId = h.name !== h.id;
+    const twin = ownId && now.hosts.some(x => x !== h && x.name === h.name);
+    setText(p.meta, (h.online ? t('온라인', 'Online') : t('오프라인', 'Offline')) + (twin ? ' · ' + h.id : ''));
+    setText(p.permName, window.madangPermission.name(h.permission));
+    setText(p.permMeaning, (now.stale || !h.online ? t(' · 마지막 확인 값', ' · last known') : '') + ' · ' + window.madangPermission.meaning(h.permission));
+    sync(p.tools, h.providers, makeTool, updateTool);
+    p.tools.hidden = !h.providers.length;
+    const hostHit = !!q && matches(q, h.title, h.id);
+    const recent = recentFor(h.id);
+    // Folders opened from browsing come back as cards while they have a room and a known name.
+    const extra = [];
+    for (const r of roomInfo.values()) {
+      if (r.hostId !== h.id || h.projects.some(x => x.id === r.projectId) || extra.some(x => x.id === r.projectId)) continue;
+      // A closed or deleted project whose rooms are still in an older room list stays off the cards.
+      if (h.closedProjects.some(x => x.id === r.projectId) || h.excludedProjects.some(x => x.id === r.projectId)) continue;
+      const name = projectNames.get(projectKey(h.id, r.projectId));
+      if (name) extra.push({ id: r.projectId, name, folder: true, trail: projectTrails.get(projectKey(h.id, r.projectId)) || '' });
+    }
+    // Projects sort by recent use.
+    const workspace = h.projects.find(x => isWorkspace(x.id));
+    const ordinary = h.projects.filter(x => !isWorkspace(x.id));
+    const all = ordinary.concat(extra);
+    const names = new Map();
+    for (const x of all) names.set(x.name, (names.get(x.name) || 0) + 1);
+    const items = all
+      .filter(project => !q || hostHit || matches(q, project.name, project.folder ? project.trail : project.id))
+      .map((project, index) => ({ key: project.id, host: h, project, recent: recent.has(project.id), index, twin: names.get(project.name) > 1 }))
+      .sort((a, b) => (b.recent - a.recent) || (a.index - b.index));
+    const free = workspace && (!q || hostHit || matches(q, '프로젝트 없음', 'No project'))
+      ? [{ key: workspace.id, host: h, project: workspace, recent: recent.has(workspace.id) }] : [];
+    sync(p.free, free, makeProject, updateProject);
+    sync(p.grid, items, makeProject, updateProject);
+    p.sub.hidden = !!q && !items.length;
+    const closedShown = paintHostClosed(section, h, q, hostHit);
+    const none = all.length ? '' : view || other ? t('아직 프로젝트가 없습니다.', 'No projects yet.')
+      : workspace ? t('아직 프로젝트가 없습니다. ‘프로젝트 없음’으로 바로 시작하거나 ‘프로젝트 추가’로 폴더를 여세요.', 'No projects yet. Start right away with ‘No project’, or open a folder with ‘Add project’.')
+      : h.closedProjects.length
+        ? t('열린 프로젝트가 없습니다. 아래 ‘닫은 프로젝트’에서 다시 열거나 ‘프로젝트 추가’로 시작하세요.', 'No open projects. Reopen one under ‘Closed projects’ or start with ‘Add project’.')
+        : t('아직 프로젝트가 없습니다. ‘프로젝트 추가’로 시작하세요.', 'No projects yet. Start with ‘Add project’.');
+    setText(p.none, [none, other && t('이 PC에 프로젝트를 추가하려면 ‘작업 지시와 승인’ 기기를 쓰세요.', 'To add a project on this PC, use a device with ‘Assign and approve’.')].filter(Boolean).join(' '));
+    p.none.hidden = !p.none.textContent || !!q;
+    section.hidden = !!q && !free.length && !items.length && !closedShown;
+    return items.length;
+  }
+
+  // ----- closed projects under each PC -----
+
+  function makeHostClosed(h) {
+    const box = create('div', 'host-closed');
+    box.hidden = true;
+    const listId = 'host-closed-' + h.id;
+    const toggle = button('host-closed-toggle');
+    const caret = create('span', 'host-closed-caret');
+    caret.setAttribute('aria-hidden', 'true');
+    const label = create('span', 'host-closed-label');
+    const count = create('span', 'host-closed-count');
+    toggle.append(caret, label, count);
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-controls', listId);
+    toggle.addEventListener('click', () => {
+      const id = box.closest('.host')?.item?.id;
+      if (!id) return;
+      if (closedOpen.has(id)) closedOpen.delete(id);
+      else closedOpen.add(id);
+      paintChooser();
+    });
+    const items = create('ul', 'host-closed-list');
+    items.id = listId;
+    const off = create('p', 'hint host-closed-off', t('닫은 프로젝트를 다시 열거나 삭제하려면 ‘작업 지시와 승인’ 권한이 있는 기기를 쓰세요.',
+      'Reopening or deleting closed projects needs a device with ‘Assign and approve’ access.'));
+    box.append(toggle, items, off);
+    return { box, toggle, label, count, items, off };
+  }
+  function unfoldClosed(hostId) { closedOpen.add(hostId); }
+  function clearHostClosed() { closedOpen.clear(); }
+  function makeClosedProject() {
+    const li = create('li', 'host-closed-row');
+    const name = create('span', 'host-closed-name');
+    const reopen = button('host-closed-reopen', t('다시 열기', 'Reopen'));
+    reopen.setAttribute('aria-haspopup', 'dialog');
+    reopen.addEventListener('click', () => li.item && openProjectSheet(li.item.host, li.item.project, 'reopen', reopen));
+    const manage = button('project-more');
+    manage.innerHTML = MORE_ICON;
+    manage.setAttribute('aria-haspopup', 'dialog');
+    manage.addEventListener('click', () => li.item && openProjectSheet(li.item.host, li.item.project, 'menu', manage));
+    li.append(name, reopen, manage);
+    li.parts = { name, reopen, manage };
+    return li;
+  }
+  function updateClosedProject(li, item) {
+    li.item = item;
+    const { name, reopen, manage } = li.parts;
+    const { project } = item;
+    setText(name, project.name);
+    const allowed = canManage();
+    reopen.hidden = manage.hidden = !allowed;
+    reopen.disabled = manage.disabled = !!now.opening;
+    setAttr(reopen, 'aria-label', t('‘' + project.name + '’ 프로젝트 다시 열기', 'Reopen project ‘' + project.name + '’'));
+    setAttr(manage, 'aria-label', t('‘' + project.name + '’ 닫은 프로젝트 관리 · 이름 바꾸기, 다시 열기, 삭제', 'Manage closed project ‘' + project.name + '’ · rename, reopen, delete'));
+    setAttr(manage, 'title', t('프로젝트 관리', 'Manage project'));
+  }
+  // Returns how many closed projects are shown; a search unfolds the list when it finds one there.
+  function paintHostClosed(section, h, q, hostHit) {
+    const c = section.parts.closed;
+    const shown = h.closedProjects.filter(p => !q || hostHit || matches(q, p.name))
+      .map(project => ({ key: project.id, host: h, project }))
+      .sort((a, b) => collator.compare(a.project.name, b.project.name));
+    c.box.hidden = !shown.length;
+    if (!shown.length) {
+      c.items.replaceChildren();
+      return 0;
+    }
+    const open = closedOpen.has(h.id) || (!!q && !hostHit);
+    setText(c.label, t('닫은 프로젝트', 'Closed projects'));
+    setText(c.count, String(shown.length));
+    setAttr(c.toggle, 'aria-expanded', String(open));
+    setAttr(c.toggle, 'aria-label', t(h.title + '의 닫은 프로젝트 ' + shown.length + '개', h.title + ' · ' + shown.length + ' closed ' + (shown.length === 1 ? 'project' : 'projects')));
+    c.items.hidden = !open;
+    c.off.hidden = !open || canManage();
+    if (open) sync(c.items, shown, makeClosedProject, updateClosedProject);
+    return shown.length;
+  }
+
+  return { makeHost, updateHost, unfoldClosed, clear: clearHostClosed };
+}

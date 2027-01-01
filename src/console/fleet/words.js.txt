@@ -1,0 +1,60 @@
+// The words more than one part uses: names of tools, efforts and rooms, and what an error code of the server means to the owner.
+function createWords({ dom }) {
+  const { EN, t, fold, explain, workspaceName } = dom;
+
+  const EFFORTS = new Map(Object.entries(window.madangWords.effort));
+  const isEffort = value => typeof value === 'string' && EFFORTS.has(value);
+  // This entry opens without a folder and never counts as a project.
+  const isWorkspace = id => id === 'pc-workspace';
+  const workspaceSub = () => t('폴더를 정하지 않고 시작합니다', 'Starts without choosing a folder');
+  // The names a project's main room goes by in every language, so that no other room takes one.
+  const isMainName = name => ['기본 방', 'main room', 'default room'].includes(fold(name));
+  const mainNameTaken = () => t('기본 방이 쓰는 이름입니다. 다른 이름을 쓰세요.', 'The main room has this name. Use another name.');
+  const projectCount = n => EN ? n + (n === 1 ? ' project' : ' projects') : '프로젝트 ' + n + '개';
+  const ROOM_NAME_MAX = 60;
+  const roomNameOf = value => typeof value === 'string' ? value.trim().replace(/\s+/g, ' ').slice(0, ROOM_NAME_MAX) : '';
+  // Explicit levels read "높음 (high)"; the inherited PC default is labelled separately in setPicker.
+  const effortName = value => EFFORTS.has(value) ? (EN ? EFFORTS.get(value) : EFFORTS.get(value) + ' (' + value + ')') : value;
+  const effortLabel = value => EFFORTS.get(value) || value;
+  const EFFORT_ORDER = [...EFFORTS.keys()];
+  const effortRank = value => { const i = EFFORT_ORDER.indexOf(value); return i < 0 ? EFFORT_ORDER.length : i; };
+  // Unique, ascending off → persistent, whatever order a host sends.
+  const sortEfforts = values => [...new Set(values)].sort((a, b) => effortRank(a) - effortRank(b));
+
+  const BUSY = t('진행 중인 요청이 끝난 뒤 다시 시도하세요.', 'Try again after the current request finishes.');
+  // Server codes in the page's language.
+  function manageProblem(err, action) {
+    const code = typeof err?.code === 'string' ? err.code : '';
+    const del = action === 'delete';
+    const codes = {
+      room_active: del
+        ? t('PC에서 이 방의 작업이 실행 중입니다. 작업이 끝난 뒤 삭제할 수 있습니다.', 'A PC job of this room is running. You can delete it once the job finishes.')
+        : t('PC에서 이 방의 작업이 실행 중입니다. 작업이 끝난 뒤 닫을 수 있습니다.', 'A PC job of this room is running. You can close it once the job finishes.'),
+      room_pending: t('그사이 남은 일이 생겼습니다. 다시 확인한 내용을 보고 정하세요.', 'New outstanding work appeared meanwhile. Review the updated counts and decide.'),
+      room_changed: t('그사이 방이 바뀌었습니다. 최신 상태를 다시 확인했습니다.', 'The room changed meanwhile. Its latest state was checked again.'),
+      room_unavailable: del
+        ? t('이 방을 찾을 수 없습니다. 이미 삭제됐을 수 있습니다. 목록을 새로 불러옵니다.', 'This room cannot be found; it may already be deleted. Reloading the list.')
+        : t('이 방을 찾을 수 없거나 이미 닫히거나 다시 열렸습니다. 목록을 새로 불러옵니다.', 'This room is gone, or was already closed or reopened. Reloading the list.'),
+      room_default: t('기본 방은 닫거나 이름을 바꾸거나 삭제할 수 없습니다.', 'The main room cannot be closed, renamed or deleted.'),
+      room_name_taken: action === 'reopen'
+        ? t('같은 이름의 방이 열려 있어 다시 열 수 없습니다. 열린 방의 이름을 바꾼 뒤 다시 여세요.', 'An open room already uses this name. Rename that room, then reopen this one.')
+        : t('같은 이름의 방이 이미 있습니다. 다른 이름을 쓰세요.', 'A room with this name already exists. Use another name.'),
+      device_access: t('이 기기에는 방을 관리할 권한이 없습니다. ‘작업 지시와 승인’ 권한이 있는 기기에서 하세요.', 'This device cannot manage rooms. Use a device with ‘Assign and approve’ access.')
+    };
+    if (Object.hasOwn(codes, code)) return codes[code];
+    if (err?.status === 403) return codes.device_access;
+    return explain(err, {
+      inspect: t('방 상태를 확인하지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not check the room. Wait a moment and try again.'),
+      close: t('방을 닫지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not close the room. Wait a moment and try again.'),
+      reopen: t('방을 다시 열지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not reopen the room. Wait a moment and try again.'),
+      rename: t('이름을 바꾸지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not rename the room. Wait a moment and try again.'),
+      connect: t('연결하지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not connect it. Wait a moment and try again.'),
+      delete: t('삭제됐는지 확인하지 못했습니다. ‘다시 확인’으로 상태를 본 뒤 정하세요.', 'Could not confirm the deletion. Use ‘Check again’ to see the room’s state, then decide.')
+    }[action]);
+  }
+
+  return {
+    isEffort, isWorkspace, workspaceName, workspaceSub, projectCount, isMainName, mainNameTaken,
+    ROOM_NAME_MAX, roomNameOf, effortName, effortLabel, sortEfforts, BUSY, manageProblem
+  };
+}

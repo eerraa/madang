@@ -1,0 +1,244 @@
+// The window for editing presets.
+function createPresets({ dom, read, pcs, picker, now }) {
+  const { t, $, create, setText, setAttr, button, fill, sync, whenBack, randomId, explain, toolName } = dom;
+  const { MAX_PRESETS, isId } = read;
+  const { hostOf, providerOf, load, savedPresets } = pcs;
+  const { makePicker, readPicker, setPicker, issue, effortIssue } = picker;
+
+  const pDialog = $('presets'), pForm = $('presets-form'), pList = $('preset-list'), pMsg = $('presets-msg');
+  const pAdd = $('preset-add'), pSubmit = $('presets-submit'), pCancel = $('presets-cancel'), pClose = $('presets-close');
+  const pFields = $('presets-fields');
+  let edit = [], editSig = '', editBase = [], pBusy = false;
+  const presetData = list => list.map(({ id, name, hostId, providerId, model, effort }) => ({ id, name, hostId, providerId, model, effort }));
+
+  function pNote(message, tone = 'error') {
+    pMsg.dataset.tone = tone;
+    setText(pMsg, message);
+  }
+
+  function makePresetRow() {
+    const li = create('li', 'preset');
+    const top = create('div', 'preset-top');
+    const name = create('input', 'preset-name');
+    name.type = 'text';
+    name.maxLength = 60;
+    name.autocomplete = 'off';
+    name.placeholder = t('이름 · 예) 꼼꼼한 검토', 'Name · e.g. Careful review');
+    const del = button('quiet small', t('삭제', 'Delete'));
+    top.append(name, del);
+    const grid = create('div', 'preset-grid');
+    const hostWrap = create('label', 'pick');
+    const host = create('select');
+    hostWrap.append(create('span', 'pick-label', 'PC'), host);
+    const toolWrap = create('label', 'pick');
+    const tool = create('select');
+    toolWrap.append(create('span', 'pick-label', t('도구', 'Tool')), tool);
+    const picker = makePicker();
+    grid.append(hostWrap, toolWrap, picker.wrap);
+    const error = create('p', 'sel-error');
+    li.append(top, grid, error);
+    li.parts = { name, del, host, tool, picker, error };
+    name.addEventListener('input', () => {
+      li.item.name = name.value;
+      name.removeAttribute('aria-invalid');
+      paintPresetError(li);
+    });
+    host.addEventListener('change', () => {
+      const item = li.item;
+      item.hostId = host.value;
+      item.providerId = hostOf(item.hostId)?.providers[0]?.id || '';
+      Object.assign(item, { model: '', effort: '', manual: false });
+      renderPresetRows();
+    });
+    tool.addEventListener('change', () => {
+      Object.assign(li.item, { providerId: tool.value, model: '', effort: '', manual: false });
+      renderPresetRows();
+    });
+    picker.onchange = () => {
+      Object.assign(li.item, readPicker(picker));
+      updatePresetRow(li, li.item);
+    };
+    del.addEventListener('click', () => {
+      const at = edit.indexOf(li.item);
+      if (at < 0) return;
+      edit.splice(at, 1);
+      renderPresetRows();
+      const rows = pList.children;
+      (rows[Math.min(at, rows.length - 1)]?.parts.name || pAdd).focus();
+    });
+    return li;
+  }
+
+  const presetOrigin = p => JSON.stringify([p.hostId, p.providerId, p.model, p.effort]);
+  // A saved preset left exactly as the server holds it may keep a level the PC dropped; it is shown
+  // and cannot be applied, but it does not block saving other presets.
+  const presetKept = item => !!item.origin && item.origin === presetOrigin(item);
+  function presetIssue(item) {
+    if (!item.name.trim()) return t('이름을 입력하세요.', 'Enter a name.');
+    if (!isId(item.hostId)) return t('PC를 고르세요.', 'Choose a PC.');
+    if (!isId(item.providerId)) return t('도구를 고르세요.', 'Choose a tool.');
+    const provider = providerOf(item.hostId, item.providerId);
+    const message = issue(item, provider);
+    return message && presetKept(item) && message === effortIssue(item, provider) ? '' : message;
+  }
+  function paintPresetError(li) {
+    const item = li.item;
+    const blocking = li.dataset.checked === 'true' ? presetIssue(item) : '';
+    const stale = !blocking && presetKept(item) ? effortIssue(item, providerOf(item.hostId, item.providerId)) : '';
+    setText(li.parts.error, blocking || (stale ? stale + t(' 이 프리셋은 고치기 전까지 적용할 수 없습니다.', ' This preset cannot be applied until it is fixed.') : ''));
+  }
+
+  function updatePresetRow(li, item) {
+    li.item = item;
+    const { name, del, host, tool, picker } = li.parts;
+    if (name.value !== item.name) name.value = item.name;
+    const h = hostOf(item.hostId);
+    fill(host, [
+      ...(item.hostId && !h ? [[item.hostId, item.hostId + t(' · 찾을 수 없음', ' · not found')]] : []),
+      ...(!item.hostId ? [['', t('PC 선택', 'Choose a PC')]] : []),
+      ...now.hosts.map(x => [x.id, x.name + (x.online ? '' : t(' · 오프라인', ' · offline'))])
+    ]);
+    if (host.value !== item.hostId) host.value = item.hostId;
+    const providers = h?.providers || [];
+    const p = providers.find(x => x.id === item.providerId) || null;
+    fill(tool, [
+      ...(item.providerId && !p ? [[item.providerId, item.providerId + t(' · 찾을 수 없음', ' · not found')]] : []),
+      ...(!item.providerId ? [['', providers.length ? t('도구 선택', 'Choose a tool') : t('도구 없음', 'No tools')]] : []),
+      ...providers.map(x => [x.id, x.name === toolName(x.kind) ? x.name : x.name + ' · ' + toolName(x.kind)])
+    ]);
+    if (tool.value !== item.providerId) tool.value = item.providerId;
+    const label = item.name.trim() || t('새 프리셋', 'New preset');
+    setAttr(name, 'aria-label', t('프리셋 이름', 'Preset name'));
+    setAttr(del, 'aria-label', t('프리셋 삭제 · ', 'Delete preset · ') + label);
+    setAttr(host, 'aria-label', 'PC · ' + label);
+    setAttr(tool, 'aria-label', t('도구 · ', 'Tool · ') + label);
+    host.disabled = tool.disabled = name.disabled = del.disabled = pBusy;
+    setPicker(picker, p, item, pBusy, label);
+    paintPresetError(li);
+  }
+
+  function renderPresetRows() {
+    sync(pList, edit, makePresetRow, updatePresetRow);
+    pAdd.disabled = pBusy || edit.length >= MAX_PRESETS;
+    setText(pAdd, edit.length >= MAX_PRESETS ? t('프리셋은 ' + MAX_PRESETS + '개까지 저장할 수 있습니다', 'Up to ' + MAX_PRESETS + ' presets can be saved') : t('프리셋 추가', 'Add preset'));
+    $('presets-none').hidden = edit.length > 0;
+  }
+
+  function addPreset(seed = {}) {
+    if (edit.length >= MAX_PRESETS) return null;
+    const host = hostOf(seed.hostId) ? seed.hostId : (now.room?.hostId && hostOf(now.room.hostId) ? now.room.hostId : now.hosts[0]?.id || '');
+    const providerId = seed.providerId || hostOf(host)?.providers[0]?.id || '';
+    const item = {
+      key: randomId(), name: seed.name || '', hostId: host, providerId,
+      model: seed.model || '', effort: seed.effort || '', manual: false
+    };
+    item.id = item.key;
+    edit.push(item);
+    renderPresetRows();
+    return item;
+  }
+
+  function openPresets(seed) {
+    if (!now.ctx || !pDialog || pDialog.open) return;
+    if (now.state !== 'ready') {
+      now.ctx.tell(t('PC 목록을 불러온 뒤 프리셋을 편집할 수 있습니다.', 'Presets can be edited once the PC list has loaded.'));
+      load();
+      return;
+    }
+    edit = now.presets.map(p => ({ ...p, key: p.id, manual: false, origin: presetOrigin(p) }));
+    editBase = presetData(now.presets);
+    editSig = JSON.stringify(presetData(edit));
+    pNote('');
+    for (const li of pList.children) delete li.dataset.checked;
+    renderPresetRows();
+    pDialog.showModal();
+    const added = seed ? addPreset(seed) : null;
+    const target = added ? pList.lastElementChild?.parts.name : pList.firstElementChild?.parts.name || pAdd;
+    if (added) pNote(t('현재 선택으로 새 프리셋을 만들었습니다. 이름을 확인하고 저장하세요.', 'Created a new preset from the current selection. Check the name and save.'), 'ok');
+    target?.focus();
+    if (added) target?.select?.();
+  }
+
+  function closePresets(force = false) {
+    if (pBusy) return;
+    const dirty = JSON.stringify(presetData(edit)) !== editSig;
+    if (!force && dirty && !window.confirm(t('저장하지 않은 프리셋 변경을 버릴까요?', 'Discard unsaved preset changes?'))) return;
+    edit = [];
+    if (pDialog.open) pDialog.close();
+    pList.replaceChildren();
+  }
+
+  function dropPresets() {
+    if (!pDialog?.open) return;
+    pBusy = false;
+    closePresets(true);
+  }
+
+  async function savePresets() {
+    if (pBusy || !now.ctx) return;
+    for (const li of pList.children) {
+      li.dataset.checked = 'true';
+      paintPresetError(li);
+    }
+    const bad = Array.from(pList.children).find(li => presetIssue(li.item));
+    if (bad) {
+      pNote(t('표시된 프리셋을 고친 뒤 저장하세요.', 'Fix the marked presets, then save.'));
+      (bad.item.name.trim() ? bad.parts.picker.manual.hidden ? bad.parts.host : bad.parts.picker.manual : bad.parts.name).focus();
+      return;
+    }
+    const payload = presetData(edit).map(p => ({ ...p, name: p.name.trim() }));
+    const mine = now.ctx, back = whenBack();
+    pBusy = true;
+    pFields.disabled = true;
+    pSubmit.disabled = pCancel.disabled = pClose.disabled = true;
+    setText(pSubmit, t('저장 중…', 'Saving…'));
+    pNote(t('저장하고 있습니다…', 'Saving…'), 'ok');
+    try {
+      const result = await mine.request('presets', { presets: payload, before: editBase });
+      if (result?.ok !== true) throw new Error('Missing confirmation');
+      if (now.ctx !== mine) return;
+      savedPresets(payload);
+      pBusy = false;
+      closePresets(true);
+      mine.tell(payload.length ? t('프리셋 ' + payload.length + '개를 저장했습니다.', 'Saved ' + payload.length + (payload.length === 1 ? ' preset.' : ' presets.')) : t('프리셋을 모두 지웠습니다.', 'Removed all presets.'));
+      mine.changed();
+    } catch (err) {
+      if (now.ctx !== mine) return;
+      if (err?.status === 401) {
+        pBusy = false;
+        closePresets(true);
+        mine.expired();
+        return;
+      }
+      pNote(window.madangTrust?.text(err?.code) || explain(err, t('프리셋을 저장하지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not save the presets. Wait a moment and try again.')));
+    } finally {
+      pBusy = false;
+      pFields.disabled = false;
+      pSubmit.disabled = pCancel.disabled = pClose.disabled = false;
+      setText(pSubmit, t('저장', 'Save'));
+      if (pDialog.open) {
+        renderPresetRows();
+        back();
+      }
+    }
+  }
+
+  if (pDialog) {
+    pForm.addEventListener('submit', event => {
+      event.preventDefault();
+      savePresets();
+    });
+    pAdd.addEventListener('click', () => {
+      if (addPreset()) pList.lastElementChild?.parts.name.focus();
+    });
+    pCancel.addEventListener('click', () => closePresets());
+    pClose.addEventListener('click', () => closePresets());
+    pDialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      closePresets();
+    });
+    $('presets-open').addEventListener('click', () => openPresets());
+  }
+
+  return { openPresets, clear: dropPresets };
+}

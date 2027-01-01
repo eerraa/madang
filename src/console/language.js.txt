@@ -1,0 +1,162 @@
+// Shared by the PC management page and the work console, before their UI scripts.
+(() => {
+  'use strict';
+  const root = document.documentElement;
+  const local = root.hasAttribute('data-system-language');
+  const key = 'madang.language';
+  let preference = root.dataset.language;
+  if (!local) {
+    try { preference = localStorage.getItem(key); } catch { /* Private browsing. */ }
+  }
+  if (!['ko', 'en'].includes(preference)) preference = 'auto';
+  const locale = local ? root.dataset.systemLanguage : navigator.language;
+  const system = /^ko(?:[-_]|$)/i.test(locale || '') ? 'ko' : 'en';
+  root.lang = preference === 'auto' ? system : preference;
+  const en = window.madangEnglish = root.lang === 'en';
+  // Dates follow the chosen language and the viewer's region: English keeps
+  // English words, but en-GB, en-AU or a French browser (en-FR) get their
+  // day/month order and clock. Korean always uses ko-KR.
+  window.madangLocale = en ? englishLocale() : 'ko-KR';
+  // One set of date shapes for the work console and the PC settings page.
+  const format = options => {
+    try { return new Intl.DateTimeFormat(window.madangLocale, options); } catch { return new Intl.DateTimeFormat(en ? 'en-US' : 'ko-KR', options); }
+  };
+  const shapes = {
+    clock: format({ hour: 'numeric', minute: '2-digit' }),
+    stamp: format({ month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }),
+    full: format({ year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+  };
+  window.madangDate = Object.freeze(Object.fromEntries(Object.entries(shapes).map(([name, f]) => [name, value => {
+    const d = value instanceof Date ? value : new Date(value);
+    return Number.isNaN(d.getTime()) ? '' : f.format(d);
+  }])));
+
+  function englishLocale() {
+    let tags = [];
+    try { tags = (navigator.languages && navigator.languages.length ? [...navigator.languages] : [navigator.language]).filter(Boolean); } catch { /* No navigator data. */ }
+    const valid = tag => {
+      try { return Intl.DateTimeFormat.supportedLocalesOf([tag]).length ? Intl.getCanonicalLocales(tag)[0] : null; } catch { return null; }
+    };
+    const english = tags.find(tag => /^en-[a-z0-9]{2,3}(?:-|$)/i.test(tag) && valid(tag));
+    if (english) return valid(english);
+    for (const tag of tags) {
+      let region;
+      try { region = new Intl.Locale(tag).maximize().region; } catch { continue; }
+      const candidate = region && valid('en-' + region);
+      if (candidate) return candidate;
+    }
+    return 'en-US';
+  }
+
+  // The words for what a Dot worker and a reasoning level are called, on both pages. One table, so
+  // the same state never has two names; colours, order and the sentences around a word stay with each page. Rows are
+  // [value, Korean, English]. test/contract-mirror-test.mjs checks that no value the server sends is missing.
+  const words = {
+    worker: [['spawning', '시작 중', 'Starting'], ['idle', '대기', 'Idle'], ['busy', '작업 중', 'Working'], ['failed', '실패', 'Failed'], ['retired', '종료됨', 'Ended']],
+    attention: [['question', '질문 대기', 'Question waiting'], ['blocked', '막힘', 'Blocked'], ['uncertain', '결과 확인 필요', 'Outcome unknown']],
+    effort: [['off', '끔', 'Off'], ['none', '없음', 'None'], ['minimal', '최소', 'Minimal'], ['low', '낮음', 'Low'], ['medium', '보통', 'Medium'], ['high', '높음', 'High'],
+      ['xhigh', '매우 높음', 'Extra high'], ['max', '최대', 'Max'], ['ultra', '울트라', 'Ultra'], ['persistent', '지속', 'Persistent']]
+  };
+  window.madangWords = Object.freeze(Object.fromEntries(Object.entries(words).map(([kind, rows]) =>
+    [kind, Object.freeze(Object.fromEntries(rows.map(([value, ko, english]) => [value, en ? english : ko])))])));
+
+  // What a Dot that does not answer is called, since when, and what its owner can do (dotNotes in src/dot/silent.ts).
+  const t = (ko, english) => en ? english : ko;
+  const notes = {
+    silent: [t('답 없음', 'no answer'), t('ChatGPT의 하루 한도에 닿았을 수 있습니다. 이 Dot의 ChatGPT 대화창에 한 줄 써 보면 알 수 있습니다.', 'It may have reached ChatGPT’s daily limit. Write one line in its ChatGPT chat to find out.')],
+    checking: [t('답을 확인하는 중', 'being checked'), t('작업자는 말하고 있지만 Dot은 아직 답하지 않았습니다.', 'A worker speaks, but the Dot itself has not answered yet.')],
+    unreachable: [t('신호를 받지 않음', 'signals refused'), t('ChatGPT가 이 Dot의 신호를 받지 않습니다. ChatGPT에서 이 Dot의 구독 요청을 다시 보내세요.', 'ChatGPT does not accept signals for this Dot. Send its subscription request in ChatGPT again.')],
+    back: [t('다시 답함', 'answers again'), t('기다리던 일을 차례로 시작합니다.', 'What waited starts, one after the other.')]
+  };
+  // The time alone for today, else with its date.
+  const when = ms => window.madangDate[new Date(ms).toDateString() === new Date().toDateString() ? 'clock' : 'stamp'](ms);
+  const since = n => [t(when(n.since) + '부터', 'since ' + when(n.since)),
+    n.waiting ? t('기다리는 일 ' + n.waiting + '개', n.waiting === 1 ? '1 task waits' : n.waiting + ' tasks wait') : ''].filter(Boolean).join(' · ');
+  window.madangDotNote = Object.freeze({
+    read(n) {
+      const at = Date.parse(n?.since);
+      return Object.hasOwn(notes, n?.state) && at > 0 ? { state: n.state, since: at, waiting: Number.isSafeInteger(n.waiting) ? n.waiting : 0 } : null;
+    },
+    word: n => notes[n.state][0], when, since, line: n => notes[n.state][0] + ' · ' + since(n), advice: n => n.state === 'back' && !n.waiting ? '' : notes[n.state][1]
+  });
+
+  if (en) {
+    for (const el of document.querySelectorAll('[data-en]')) el.textContent = el.dataset.en;
+    for (const attr of ['title', 'aria-label', 'placeholder', 'alt', 'aria-description']) {
+      const name = 'data-en-' + attr;
+      for (const el of document.querySelectorAll('[' + name + ']')) el.setAttribute(attr, el.getAttribute(name));
+    }
+  }
+
+  function picker(container) {
+    const label = document.createElement('label');
+    label.className = 'language-choice';
+    const title = document.createElement('span');
+    title.textContent = container.closest('#nav-lang') ? (en ? 'Work console' : '작업 콘솔') : (en ? 'Language' : '언어');
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', '언어 / Language');
+    const auto = local ? (en ? 'PC language' : 'PC 언어 따르기') : (en ? 'Browser language' : '브라우저 언어 따르기');
+    select.add(new Option(auto, 'auto'));
+    for (const [value, text] of [['ko', '한국어'], ['en', 'English']]) {
+      const option = new Option(text, value);
+      option.lang = value;
+      select.add(option);
+    }
+    select.value = preference;
+    select.addEventListener('change', async () => {
+      const language = select.value;
+      if (language === preference) return;
+      select.value = preference;
+      // The page is loaded anew, so what lives in this page alone has to be finished first.
+      const first = local ? (!document.querySelector('#savebar').hidden || !document.querySelector('#working').hidden) &&
+          t('변경 사항을 저장하거나 작업을 마친 뒤 언어를 바꿔 주세요.', 'Finish your changes before switching languages.')
+        : window.madangPending?.() && t('보낸 요청이 처리됐는지 아직 모릅니다. 지금 언어를 바꾸면 같은 요청을 다시 보낼 수 없습니다. 답을 기다리거나, 먼저 ‘같은 요청 다시 보내기’나 ‘재시도 중단’을 누르세요.',
+          'It is not known yet whether your request went through. If you change the language now, the same request cannot be sent again. Wait for the answer, or press ‘Retry same request’ or ‘Stop retrying’ first.');
+      if (first) {
+        alert(first);
+        return;
+      }
+      const hasInput = [...document.querySelectorAll('input[type=password]')].some(el => el.value);
+      // The work console keeps its unsent message drafts across this one reload (app.js, sessionStorage),
+      // so only passwords and other unsaved input still need the question.
+      const keeper = !local && typeof window.madangKeepDraft === 'function' ? window.madangKeepDraft : null;
+      if ((hasInput || (!keeper && document.querySelector('#body')?.value) || document.querySelector('.sec-req input:checked')) &&
+          !confirm(en ? 'Changing language reloads the page. Discard unsaved input?' : '언어를 바꾸면 화면을 다시 불러옵니다. 저장하지 않은 입력을 지울까요?')) return;
+      const files = !local && window.madangDraftFiles?.() || 0;
+      if (files && !confirm(en ? `Changing language reloads the page. Your text is kept, but choose the ${files === 1 ? 'attached file' : files + ' attached files'} again afterwards. Continue?`
+        : `언어를 바꾸면 화면을 다시 불러옵니다. 쓰던 글은 남지만 첨부한 파일 ${files}개는 다시 골라야 합니다. 계속할까요?`)) return;
+      if (!local && window.madangHistory?.unsaved() && !confirm(t('전체 기록에 저장하지 않은 글이 있습니다. 언어를 바꾸면 화면을 다시 불러와 지워집니다. 계속할까요?',
+        'Full history has text that is not saved. Changing language reloads the page and discards it. Continue?'))) return;
+      if (keeper && !keeper() && ['#body', '#dot-scope'].some(s => document.querySelector(s)?.value) &&
+          !confirm(en ? 'Your unsent message could not be kept. Changing language reloads the page and discards it. Continue?' : '보내지 않은 글을 보관하지 못했습니다. 언어를 바꾸면 화면을 다시 불러와 지워집니다. 계속할까요?')) return;
+      select.disabled = true;
+      try {
+        if (local) {
+          const tab = document.querySelector('#m-tabs [aria-selected=true]');
+          const section = tab?.id.slice(4) || 'home';
+          // Page tabs (data-page-tab: Ilson, Work history) have no link section. The
+          // Host answers 'ilson' with an unsectioned link for any of them, and this
+          // history entry brings the reload back to the same tab.
+          const pageTab = section === 'ilson' || !!tab?.hasAttribute?.('data-page-tab');
+          const result = await window.madangSetLanguage(language, pageTab ? 'ilson' : section);
+          if (!result) throw Error('not saved');
+          // A fragment-only navigation does not restart the UI. The local bridge
+          // consumes the fresh one-use fragment and removes it on the next load.
+          history.replaceState(pageTab ? {madangTab: section} : null, '', result.url);
+          location.reload();
+        } else {
+          if (language === 'auto') localStorage.removeItem(key);
+          else localStorage.setItem(key, language);
+          location.reload();
+        }
+      } catch {
+        alert(en ? 'Could not save the language setting.' : '언어 설정을 저장하지 못했습니다.');
+        select.disabled = false;
+      }
+    });
+    label.append(title, select);
+    container.replaceChildren(label);
+  }
+  window.madangLanguagePicker = picker;
+  for (const container of document.querySelectorAll('[data-language-picker]')) picker(container);
+})();

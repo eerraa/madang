@@ -1,0 +1,2306 @@
+// 마당 작업 콘솔 — 전체 기록 (Full history). Replaces the optional Windows Madang Manager.
+// Reads every room the server keeps, whether or not any PC is connected: console rooms, Dot and CLI
+// workflow rooms and mail rooms. It never sends room mail. Its only writes are
+// create, note, close and reopen for mail rooms (POST history-manage) and the owner's
+// review mark on an instruction the server lists as reviewable (POST history-review); the server checks both.
+// Which instructions may be marked comes only from the server's reviewable list for the room's latest
+// revision, never from the replies on the page; marks and that list are dropped when the revision moves.
+// Approvers only: app.js passes approver() in the context and calls sync() when access changes.
+// An answer the Dot refused, and what came of it, carries the disposition 'historical'. It stays readable, but is never green,
+// never finished work and never offered for review.
+// Builds its DOM with createElement and textContent only: no innerHTML, no data in attributes that
+// execute, no inline handlers. Message bodies are shown as plain text.
+// English when the page sets window.madangEnglish === true before this script; Korean otherwise.
+// Green (data-tone ok) is kept for what the room record confirms; what the Dot reported is never green.
+// Dispatch control instructions never count as finished work and never get a review mark.
+// Dot workers (v0.4.0, reviews/design-dot-workers-v0.4.ko.md §3.6): messages with dotWorker and the room's
+// dotWorkers. A worker belongs to one room. Its model is only requested (not verified).
+// Dispatch controls fold into the control drawer; only a server-verified worker DONE (envelopeVerified) is green.
+function startHistory() {
+  const {
+    $, EN, t, serverText, list, workspaceName, projectTitle, pcTitle, projectRoomName, aboutRoom, create: el, setText, attrs, on, drawIcon, iconButton, redraw, whenBack, lastOnly
+  } = createPage();
+  const PAGE = 50;
+  const JOB = /^[A-Za-z0-9][A-Za-z0-9_.\-/]{0,95}$/;
+  const RESERVED = /^console\//i;
+  const NOTE_MAX = 200;
+  const LONG_BODY = 700, LONG_LINES = 14;
+  // An agent label as the server writes it (src/dot/labels.mts). The Dot filter is an exact match:
+  // "dot" never includes "dot1".
+  const LABEL = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+
+  // ---------- small helpers ----------
+
+  // Fixed path data only; never data from the server.
+  const PATHS = {
+    archive: ['M4 5h16v4H4z', 'M5.5 9v9.5A1.5 1.5 0 0 0 7 20h10a1.5 1.5 0 0 0 1.5-1.5V9', 'M10 13h4'],
+    refresh: ['M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5'],
+    back: ['M15 6l-6 6 6 6'],
+    close: ['M6 6l12 12M18 6 6 18'],
+    search: ['M11 17.5a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13z', 'm16 16 4.5 4.5'],
+    plus: ['M12 5v14M5 12h14'],
+    warn: ['M12 4 2.5 20h19z', 'M12 10v4.5M12 17.2v.1'],
+    info: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M12 11v5.5M12 7.8v.1'],
+    check: ['M5 12.5l4.5 4.5L19 7.5'],
+    link: ['M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1', 'M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1'],
+  };
+  const icon = (name, size = 18) => drawIcon(PATHS[name], size, 'hx-ic');
+  const button = (cls, label, ic) => iconButton(cls, label, ic && icon(ic));
+  const str = (v, max = 4000) => typeof v === 'string' ? v.slice(0, max) : '';
+  const num = v => Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : null;
+  const count = v => Array.isArray(v) ? v.length : Math.max(0, num(v) ?? 0);
+  const time = v => {
+    if (!v) return null;
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? null : d;
+  };
+  const fmt = (v, shape = 'full') => {
+    const d = time(v);
+    if (!d) return '';
+    if (window.madangDate?.[shape]) return window.madangDate[shape](d);
+    try { return d.toLocaleString(window.madangLocale || (EN ? 'en-US' : 'ko-KR')); } catch { return d.toISOString(); }
+  };
+  function stamp(v, shape = 'stamp') {
+    const d = time(v);
+    if (!d) return el('span', 'hx-none', t('기록 없음', 'not recorded'));
+    const n = el('time', null, fmt(d, shape));
+    n.dateTime = d.toISOString();
+    n.title = fmt(d, 'full');
+    return n;
+  }
+  const integer = new Intl.NumberFormat(window.madangLocale || (EN ? 'en-US' : 'ko-KR'));
+  const KINDS = new Map([
+    ['INSTRUCTION', t('지시', 'Instruction')], ['ANSWER', t('답변', 'Answer')], ['NOTICE', t('알림', 'Notice')],
+    ['RELEASE', t('종료 허락', 'Release')], ['REPORT', t('보고', 'Report')], ['QUESTION', t('질문', 'Question')],
+    ['ACK', t('접수', 'Acknowledged')], ['DONE', t('완료', 'Done')], ['BLOCKED', t('진행 보류', 'Blocked')],
+    ['NOTE', t('메모', 'Note')]
+  ]);
+  const ROOM_STATES = new Map([
+    ['open', t('열림', 'Open')], ['closed', t('닫힘', 'Closed')], ['archived', t('보관됨', 'Archived')]
+  ]);
+  const SOURCES = new Map([
+    ['console', [t('콘솔', 'Console'), t('작업 콘솔에서 만든 방입니다. 콘솔에서 관리합니다.', 'Made in the work console and managed there.')]],
+    ['workflow', [t('워크플로', 'Workflow'), t('Dot·CLI 워크플로가 만든 방입니다. 워크플로가 관리합니다.', 'Made by a Dot or CLI workflow, which manages it.')]],
+    ['mail', ['CLI', t('명령줄(CLI)의 리드가 만든 방입니다. 여기서 메모를 고치고 닫거나 다시 열 수 있습니다.', 'A room made by a lead on the command line. You can change its note, close it or reopen it here.')]],
+  ]);
+  const WORKER_STATES = new Map([
+    ['working', t('작업 중', 'Working')], ['running', t('실행 중', 'Running')], ['waiting', t('대기 중', 'Waiting')],
+    ['asleep', t('쉬는 중', 'Resting')], ['quiet', t('연락 없음', 'Quiet')], ['released', t('종료됨', 'Released')],
+    ['never', t('연결한 적 없음', 'Never connected')]
+  ]);
+  const STATE_FILTERS = [
+    ['all', t('전체', 'All')], ['open', t('열림', 'Open')], ['closed', t('닫힘', 'Closed')], ['archived', t('보관됨', 'Archived')]
+  ];
+  const TABS = [
+    ['handover', t('인계·주의', 'Handover')], ['work', t('지시와 보고', 'Instructions')],
+    ['timeline', t('타임라인', 'Timeline')], ['workers', t('작업자', 'Workers')]
+  ];
+  // An answer the Dot refused, and what came of it: [label, explanation]. Never green, never reviewable.
+  const DISPOSITIONS = new Map([
+    ['historical', [t('기록만 남음', 'Record only'),
+      t('Dot이 이 답변을 받지 않았습니다. 답변과 그에 따른 보고는 기록으로만 남고 작업 상태에 넣지 않습니다.', 'The Dot did not take this answer. The answer and the report on it stay as a record only and do not count for the task.')]]
+  ]);
+  const settled = m => !!m?.disposition;
+
+  const ERRORS = new Map([
+    ['history_changed', t('그 사이 방 기록이 바뀌었습니다. 최신 기록을 다시 불러왔으니 확인한 뒤 다시 시도하세요.',
+      'The room changed in the meantime. The latest history has been loaded again; check it and try again.')],
+    ['history_project_closed', t('이 방은 닫은 프로젝트에 연결되어 있습니다. 프로젝트와 방에서 프로젝트를 먼저 다시 여세요.',
+      'This room is connected to a closed project. Reopen the project first in Projects and rooms.')],
+    ['history_unavailable', t('기록 저장소를 지금 읽을 수 없습니다. 잠시 후 다시 시도하세요.',
+      'The history store cannot be read right now. Try again in a moment.')],
+    ['history_pending', t('기록을 아직 정리하는 중입니다. 잠시 후 새로고침하세요.',
+      'The history is still being prepared. Refresh in a moment.')],
+    ['history_readonly', t('콘솔과 워크플로가 만든 방은 여기서 바꿀 수 없습니다.',
+      'Rooms made by the console or a workflow cannot be changed here.')],
+    ['history_unverified', t('서버가 이 지시와 결과의 근거를 확인하지 못해 검토 표시를 바꾸지 않았습니다.',
+      'The server could not verify this instruction and its result, so the review mark was not changed.')],
+    ['history_exists', t('같은 이름의 방이 이미 있습니다. 다른 이름을 쓰세요.',
+      'A room with this name already exists. Use another name.')],
+  ]);
+  const OFFLINE = t('기록을 불러오지 못했습니다. 연결 상태를 확인하고 새로고침하세요.',
+    'Could not load the history. Check your connection and refresh.');
+  // The server refuses a label it does not have configured (400) without saying more.
+  const dotRefused = dot => t('서버가 Dot 필터 ' + dot + '을(를) 받지 않았습니다. 이 서버 설정에서 빠진 Dot일 수 있습니다. Dot 필터를 지우고 다시 보세요.',
+    'The server did not accept the Dot filter ' + dot + '. That Dot may no longer be configured on this server. Clear the Dot filter and try again.');
+  function errorText(err, fallback = OFFLINE) {
+    const code = typeof err?.code === 'string' ? err.code : '';
+    if (ERRORS.has(code)) return ERRORS.get(code);
+    if (err?.status === 403) return t('이 기기에는 전체 기록을 볼 권한이 없습니다.', 'This device is not allowed to open the room history.');
+    if (err?.status === 429) return t('요청이 많습니다. 잠시 후 다시 시도하세요.', 'Too many requests. Try again in a moment.');
+    if (code && typeof window.madangErrorCode === 'function') {
+      try { const text = window.madangErrorCode(code); if (text) return text; } catch { /* fall through */ }
+    }
+    if (code && !/^[a-z_]+$/.test(code)) return serverText(code);
+    return fallback;
+  }
+
+  // ---------- normalizing server data (nothing is trusted to have the right shape) ----------
+
+  // 'project · room · PC' of a console room, or '' for any other.
+  function roomName(n) {
+    if (!n || typeof n !== 'object') return '';
+    const project = projectTitle(str(n.project, 120)), pc = str(n.pc, 80);
+    return [projectRoomName(n.workspace === true ? workspaceName() : !project ? t('목록에 없는 프로젝트', 'Project no longer listed')
+      : project + (n.gone === true ? t(' (목록에서 뺌)', ' (removed from the list)') : ''), str(n.room, 120)), pc && pcTitle(pc)].filter(Boolean).join(' · ');
+  }
+  function summary(r) {
+    if (!r || typeof r !== 'object' || typeof r.job !== 'string' || !r.job) return null;
+    return {
+      job: r.job.slice(0, 200),
+      state: str(r.state, 40) || 'open',
+      // The server's own mark on a console room; the badge already says it.
+      note: r.source === 'console' && r.note === 'Owner console' ? '' : str(r.note, 400),
+      name: roomName(r.name),
+      createdAt: str(r.createdAt, 64) || null,
+      closedAt: str(r.closedAt, 64) || null,
+      lastAt: str(r.lastAt, 64) || null,
+      messages: Math.max(0, num(r.messages) ?? 0),
+      lastSeq: num(r.lastSeq) ?? 0,
+      source: ['console', 'workflow', 'mail'].includes(r.source) ? r.source : 'mail',
+      rawState: r.state, rawNote: typeof r.note === 'string' ? r.note : null
+    };
+  }
+  // Message ids as the server sends them in reviewed and reviewable (m123).
+  const MSG_ID = /^m[1-9]\d{0,15}$/;
+  const ids = v => new Set(list(v).filter(x => typeof x === 'string' && MSG_ID.test(x)));
+
+  function message(m) {
+    if (!m || typeof m !== 'object') return null;
+    const seq = num(m.seq);
+    if (seq == null) return null;
+    const to = Array.isArray(m.to) ? m.to.map(String).join(', ') : str(m.to, 200);
+    return {
+      id: str(m.id, 64) || 'seq' + seq, seq,
+      at: str(m.at, 64) || null,
+      from: str(m.from, 80) || '?', to,
+      kind: str(m.kind, 24).toUpperCase() || 'NOTE',
+      body: typeof m.body !== 'string' ? '' : window.madangParts?.(m.body) ?? m.body,
+      replyTo: str(m.replyTo, 64) || null,
+      supersedes: str(m.supersedes, 64) || null,
+      superseded: m.superseded === true || (typeof m.superseded === 'string' && m.superseded !== ''),
+      supersededBy: typeof m.superseded === 'string' ? m.superseded : '',
+      principal: str(m.principal, 24),
+      deliveredAt: str(m.deliveredAt, 64) || null,
+      disposition: DISPOSITIONS.has(m.disposition) ? m.disposition : '',
+      addition: m.addition === true,
+      thread: m.dotWorker == null ? null : workerRecord(m.dotWorker)
+    };
+  }
+
+  // ---------- Dot worker records (safe metadata only; nothing here is a key or connection) ----------
+
+  const msgId = x => typeof x === 'string' && MSG_ID.test(x) ? x : '';
+  const labelOf = x => typeof x === 'string' && LABEL.test(x) ? x : '';
+  // Dot workers (reviews/design-dot-workers-v0.4.ko.md §3.6). A worker belongs to this room alone; the page
+  // never shows another room, another project or a model it cannot verify.
+  const WORKER_ID = /^dw[0-9a-f]{24}$/;
+  // The Dot's own control identities send dispatch reports.
+  const DOT_AGENT_ID = /^d[rs][0-9a-f]{24}$/;
+  const WORKER_ALIAS = /^[a-z][a-z0-9-]{0,31}$/;
+  const SESSION_PATH = /^\/root(?:\/[a-z0-9_]{1,48}){0,3}$/;
+  const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+  const WORKER_PHASES = new Set(['dispatch', 'task', 'answer']);
+  const WORKER_STATE = new Set(['spawning', 'idle', 'busy', 'failed', 'retired']);
+  const WORKER_ATTENTION = new Set(['question', 'blocked', 'uncertain']);
+  // Operation outcomes as dispatch states. 'done' and 'sent': the Dot reported followup_task accepted.
+  // 'uncertain': not known whether it was sent.
+  const WORKER_DISPATCH = new Map([['done', 'sent'], ['sent', 'sent'], ['uncertain', 'unknown'], ['rejected', 'rejected'], ['failed', 'rejected'],
+    ['withdrawn', 'withdrawn'], ['retired', 'withdrawn'], ['claimed', 'claimed'], ['queued', 'pending']]);
+  const effortOf = v => { const e = v && typeof v === 'object' ? v.requested : v; return typeof e === 'string' && EFFORTS.has(e) ? e : ''; };
+  function workerOf(v) {
+    if (!v || typeof v !== 'object' || Array.isArray(v) || typeof v.id !== 'string' || !WORKER_ID.test(v.id) || !labelOf(v.dot)) return null;
+    return { id: v.id, alias: typeof v.alias === 'string' && WORKER_ALIAS.test(v.alias) ? v.alias : '', dot: v.dot,
+      effort: effortOf(v.effort),
+      model: typeof v.model?.requested === 'string' ? v.model.requested.slice(0, 64) : '',
+      path: typeof v.path === 'string' && SESSION_PATH.test(v.path) ? v.path : '',
+      // The worker whose result it was called to check.
+      checks: typeof v.checks?.worker === 'string' && WORKER_ID.test(v.checks.worker) ? { id: v.checks.worker, alias: WORKER_ALIAS.test(v.checks.alias) ? v.checks.alias : '' } : null };
+  }
+  // The room header's worker: the same identity, its state and open question, and its task count in this room.
+  function roomWorker(v) {
+    const w = workerOf(v);
+    if (!w) return null;
+    const n = num(v.tasksInRoom);
+    return { ...w, state: WORKER_STATE.has(v.state) ? v.state : '', attention: WORKER_ATTENTION.has(v.attention) ? v.attention : '',
+      ended: v.retireReason === 'worker_expired' ? t('7일 동안 쓰지 않아 종료됨', 'Ended after 7 days without use')
+        : v.retireReason === 'checked' ? t('결과 확인을 마치고 종료됨', 'Ended after its check') : '',
+      attentionMessageId: msgId(v.attentionMessageId), tasks: Number.isSafeInteger(n) && n >= 0 && n < 1e6 ? n : 0 };
+  }
+  // The server's worker evidence for an owner instruction, or for a reply, the instruction it answers.
+  function workerRecord(v) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+    const worker = workerOf(v.worker);
+    if (!worker || !WORKER_PHASES.has(v.phase)) return null;
+    return {
+      worker, workerId: worker.id, phase: v.phase, dot: worker.dot, task: msgId(v.task), dispatch: msgId(v.dispatch),
+      dispatchState: WORKER_DISPATCH.get(v.dispatchState) || '',
+      // Green only on a worker DONE the server matched to this worker's Dot binding and dispatch generation.
+      envelopeVerified: v.phase === 'task' && v.envelopeVerified === true && v.attribution === 'dot_binding'
+    };
+  }
+  const owner = m => m.principal === 'pc';
+  // A Dot worker's DONE the server did not match to the worker's binding and dispatch generation.
+  const unverifiedDone = m => m.kind === 'DONE' && !owner(m) && m.thread?.phase === 'task' && !m.thread.envelopeVerified;
+  // A Dot's DONE to a dispatch control instruction: a report, never finished work.
+  const controlReport = m => m.kind === 'DONE' && !owner(m) && !!m.thread && m.thread.phase !== 'task';
+  // The kind badge. A DONE is green only as finished work: an unverified worker DONE and a control report get
+  // their own neutral tones, so no stylesheet rule for the plain DONE can ever color them.
+  const kindText = m => owner(m) && m.kind === 'REPORT' ? t('메모', 'Note') : m.addition ? t('덧붙임', 'Addition') : KINDS.get(m.kind) || m.kind;
+  function kindBadge(m) {
+    const label = kindText(m);
+    if (settled(m) && m.kind === 'DONE') return badge(label, 'kind-done-historical', DISPOSITIONS.get(m.disposition)[1]);
+    if (unverifiedDone(m)) return badge(label, 'kind-done-unverified',
+      t('서버가 확인하지 않은 완료입니다. 작업 완료로 세지 않습니다.', 'A DONE the server did not verify. Not counted as finished work.'));
+    if (controlReport(m)) return badge(label, 'kind-done-control',
+      t('제어 지시에 대한 Dot의 보고입니다. 작업 완료가 아닙니다.', 'The Dot’s report on a control instruction. Not work completion.'));
+    return badge(label, 'kind-' + m.kind.toLowerCase());
+  }
+  // Configured Dot labels from the history list, offered as filters.
+  const dotList = v => [...new Set(list(v).filter(x => typeof x === 'string' && LABEL.test(x)))].slice(0, 32);
+
+  // ---------- state ----------
+
+  const blankList = () => ({ state: 'all', q: '', dot: '', dots: null, offset: 0, rooms: [], more: false, loadedAt: null, stale: false,
+    error: '', loading: false, loaded: false });
+  const S = {
+    ctx: null, open: false, built: false, returnFocus: null,
+    list: blankList(),
+    detail: null, tab: 'handover', kind: '', pane: 'list', msg: '', msgTone: '',
+    manage: { busy: false, confirm: '', error: '' }, create: { open: false, error: '' },
+    // The note being written in each room: its text, and the stored note it was started from.
+    notes: new Map(),
+    reviewBusy: '', expanded: new Set()
+  };
+  // The list and the open room are each asked for by many: a search, a filter, a refresh, a change made here.
+  const listReads = lastOnly(), roomReads = lastOnly();
+  // dot: the exact label this record was read with ('' for the whole room). A filtered record is
+  // partial by design: no review marks are offered on it, and its summaries say so.
+  const blankDetail = (job, dot = '') => ({
+    job, dot, room: null, messages: [], before: null, more: false, incomplete: false, workers: [], reviewed: new Set(),
+    reviewable: new Set(), dotWorkers: [], loadedAt: null, error: '', loading: true, older: false, olderError: ''
+  });
+  // The list and the record both bring the summary of a room, and their answers come in any order. The newer number counts, and with the same
+  // number (another note, closed) what was asked for later. asked counts the questions.
+  let asked = 0;
+  const known = new Map(); // job -> { room, at }
+  const latest = job => known.get(job).room;
+  function learn(room, at) {
+    const was = known.get(room.job);
+    if (!was || (room.lastSeq - was.room.lastSeq || at - was.at) >= 0) known.set(room.job, { room, at });
+  }
+  // A record goes with the summary it came with, and says so when more is known of the room by now.
+  const behind = d => !!d?.room && latest(d.room.job).lastSeq > d.room.lastSeq;
+  function follow(d) { if (d?.room && !behind(d)) d.room = latest(d.room.job); }
+  const filtered = d => !!d?.dot;
+  const allowed = () => !!S.ctx && (typeof S.ctx.approver !== 'function' || S.ctx.approver() === true);
+
+  // ---------- DOM skeleton ----------
+
+  let section, entry, projectsEntry, projectsHint, listPane, detailPane, search, filters, dotWrap, dotSelect, countLine, roomList, pager, createBox, notice;
+
+  // What this view holds and what it does not, in the owner's terms.
+  function scopeBox() {
+    const box = el('details', 'hx-scope');
+    box.id = 'hx-scope';
+    const sum = el('summary', null, t('여기에 있는 것과 없는 것', 'What is here and what is not'));
+    box.append(sum);
+    const dl = el('dl', 'hx-scope-list');
+    const row = (tone, term, text) => {
+      const div = el('div', 'hx-scope-row');
+      div.dataset.tone = tone;
+      div.append(el('dt', null, term), el('dd', null, text));
+      dl.append(div);
+    };
+    row('here', t('있음 · 마당 메시지', 'Here · Madang messages'),
+      t('PC, Dot, 에이전트가 마당 방에 보낸 지시, 보고, 질문, 완료입니다. 열린 방, 닫힌 방, 보관된 방이 모두 나옵니다.',
+        'Instructions, reports, questions and DONEs that the PC, Dots and agents sent in Madang rooms. Open, closed and archived rooms are all listed.'));
+    row('here', t('있음 · 닫힌 방', 'Here · Closed rooms'),
+      t('방을 닫으면 프로젝트와 방 목록에서는 빠지지만 여기에는 남습니다. 상태에서 ‘닫힘’을 고르세요.',
+        'A closed room leaves the Projects and rooms list but stays here. Choose Closed under the state filter.'));
+    row('limit', t('요약만 · 보관된 방', 'Summary only · Archived rooms'),
+      t('방을 보관하면 서버가 메시지를 지우고 상태, 날짜, 메모, 메시지 개수만 남깁니다. 메시지 내용은 볼 수 없고 검토 표시도 할 수 없습니다.',
+        'Archiving a room deletes its messages; the server keeps only its state, dates, note and how many messages it had. Message content cannot be shown, and review marks are not available.'));
+    row('absent', t('없음 · ChatGPT에서만 나눈 대화', 'Not here · ChatGPT-only conversation'),
+      t('ChatGPT 안에서 Dot과 주고받은 대화는 Dot이 마당 메시지로 보내지 않는 한 서버에 남지 않습니다. 그 대화는 ChatGPT에서 보세요.',
+        'What you and a Dot said inside ChatGPT is not stored on the server unless the Dot sent it as Madang mail. See ChatGPT for that conversation.'));
+    row('absent', t('없음 · 로컬 작업자 세션 목록', 'Not here · Local worker session registry'),
+      t('각 PC가 실행한 로컬 에이전트 세션 목록은 그 PC에 있습니다. 여기서는 방에 남은 작업자 이름, 상태, 마지막 연락만 보입니다.',
+        'The list of local agent sessions each PC ran is kept on that PC. Here you see only the worker names, states and last contact recorded for a room.'));
+    box.append(dl);
+    return box;
+  }
+
+  function build() {
+    if (S.built) return;
+    const appEl = $('app');
+    if (!appEl) return;
+    S.built = true;
+
+    // The entry in the top bar: present on every screen of the console, with or without a PC.
+    entry = button('hx-entry', '', 'archive');
+    entry.id = 'history-toggle';
+    const entryText = el('span', 'hx-entry-text', t('전체 기록', 'Full history'));
+    entry.append(entryText);
+    attrs(entry, {
+      'aria-pressed': 'false', 'aria-controls': 'room-history', 'aria-keyshortcuts': 'Alt+H', hidden: true,
+      title: t('전체 기록 · PC 연결과 관계없이 서버에 남은 모든 방을 봅니다 (Alt+H)',
+        'Full history · Every room the server keeps, with or without a connected PC (Alt+H)')
+    });
+    const bar = appEl.querySelector('.bar');
+    const before = $('refresh');
+    if (bar && before && before.parentElement === bar) bar.insertBefore(entry, before);
+    else bar?.append(entry);
+    entry.addEventListener('click', () => S.open ? close() : show());
+
+    // A second door from the project chooser, which is what a console without any PC shows.
+    const tools = appEl.querySelector('#projects .projects-tools');
+    if (tools) {
+      projectsEntry = button('hx-projects-entry', t('전체 기록 보기', 'Open full history'), 'archive');
+      attrs(projectsEntry, { 'aria-controls': 'room-history', hidden: true });
+      projectsEntry.addEventListener('click', () => show());
+      tools.prepend(projectsEntry);
+    }
+    // Said in the chooser itself, where people look for a finished room first.
+    const projectsSection = $('projects');
+    if (projectsSection) {
+      projectsHint = el('p', 'hint hx-projects-hint');
+      projectsHint.id = 'hx-projects-hint';
+      attrs(projectsHint, { hidden: true });
+      const finder = projectsSection.querySelector(':scope > .finder');
+      if (finder) finder.after(projectsHint);
+      else projectsSection.querySelector('.projects-head')?.after(projectsHint);
+    }
+
+    section = el('section', 'hx');
+    attrs(section, { id: 'room-history', 'aria-labelledby': 'hx-title', tabindex: '-1', hidden: true, 'data-pane': 'list' });
+
+    const head = el('header', 'hx-head');
+    const intro = el('div', 'hx-intro');
+    const h1 = el('h1', null, t('전체 기록', 'Full history'));
+    h1.id = 'hx-title';
+    const lede = el('p', 'lede', t('PC가 연결되어 있지 않아도, 프로젝트나 방을 고르지 않아도 서버에 남은 모든 마당 방의 기록을 봅니다. 콘솔에서 만든 방과 CLI에서 만든 방, 닫히거나 보관된 방이 모두 있습니다. 여기서는 메시지를 보내지 않습니다.',
+      'See every Madang room the server keeps, without a connected PC and without choosing a project or room first: rooms made in the console or on the command line, also closed and archived ones. Nothing is sent from here.'));
+    intro.append(h1, lede, scopeBox());
+    const headTools = el('div', 'hx-head-tools');
+    const refreshBtn = button('hx-refresh', t('새로고침', 'Refresh'), 'refresh');
+    refreshBtn.dataset.key = 'refresh';
+    refreshBtn.addEventListener('click', () => reloadAll());
+    const closeBtn = button('quiet hx-leave', t('돌아가기', 'Back'), 'close');
+    closeBtn.dataset.key = 'close';
+    attrs(closeBtn, { 'aria-keyshortcuts': 'Escape' });
+    closeBtn.addEventListener('click', () => close());
+    headTools.append(refreshBtn, closeBtn);
+    head.append(intro, headTools);
+
+    const evidence = el('p', 'hx-evidence');
+    evidence.append(icon('info', 16), el('span', null, t('보관된 기록입니다. 서버에 저장된 메시지와 상태를 불러온 시각 기준으로 보여 주며, 실시간 상태나 PC의 현재 상황과 다를 수 있습니다.',
+      'Stored records. Messages and states are shown as of when they were loaded from the server and may differ from what is happening now or on a PC.')));
+
+    notice = el('p', 'hx-notice');
+    attrs(notice, { role: 'status', 'aria-live': 'polite' });
+
+    const body = el('div', 'hx-body-grid');
+
+    // List pane
+    listPane = el('div', 'hx-list-pane');
+    attrs(listPane, { role: 'region', 'aria-label': t('방 목록', 'Room list') });
+    const finder = el('div', 'hx-finder');
+    const searchWrap = el('div', 'search hx-search');
+    searchWrap.append(icon('search'));
+    const searchLabel = el('label', 'sr', t('프로젝트, PC, 방 이름이나 메모로 찾기', 'Search by project, PC, room name or note'));
+    searchLabel.htmlFor = 'hx-q';
+    search = el('input');
+    attrs(search, {
+      type: 'search', id: 'hx-q', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', enterkeyhint: 'search',
+      placeholder: t('프로젝트, PC, 방 이름, 메모', 'Project, PC, room name or note'), maxlength: '120',
+      'aria-describedby': 'hx-q-hint hx-count', 'aria-controls': 'hx-rooms'
+    });
+    let debounce = 0;
+    search.addEventListener('input', () => {
+      clearTimeout(debounce);
+      debounce = setTimeout(() => {
+        const q = search.value.trim();
+        if (q === S.list.q) return;
+        S.list.q = q;
+        S.list.offset = 0;
+        loadList();
+      }, 300);
+    });
+    search.addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        clearTimeout(debounce);
+        S.list.q = search.value.trim();
+        S.list.offset = 0;
+        loadList();
+      }
+    });
+    searchWrap.append(searchLabel, search);
+
+    filters = el('fieldset', 'hx-filters');
+    const legend = el('legend', 'sr', t('방 상태', 'Room state'));
+    filters.append(legend);
+    for (const [value, label] of STATE_FILTERS) {
+      const l = el('label', 'hx-filter');
+      const input = el('input');
+      attrs(input, { type: 'radio', name: 'hx-state', value });
+      input.checked = value === S.list.state;
+      input.addEventListener('change', () => {
+        if (!input.checked) return;
+        S.list.state = value;
+        S.list.offset = 0;
+        loadList();
+      });
+      l.append(input, el('span', null, label));
+      filters.append(l);
+    }
+
+    // Dot filter: rooms, and then messages, from or to one exact Dot label.
+    dotWrap = el('div', 'hx-dot-filter');
+    attrs(dotWrap, { hidden: true });
+    const dotLabel = el('label', null, t('Dot', 'Dot'));
+    dotLabel.htmlFor = 'hx-dot';
+    dotSelect = el('select');
+    attrs(dotSelect, { id: 'hx-dot', 'aria-describedby': 'hx-dot-hint' });
+    dotSelect.dataset.key = 'dot';
+    dotSelect.addEventListener('change', () => setDot(dotSelect.value));
+    const dotClear = button('quiet small hx-dot-clear', t('Dot 필터 지우기', 'Clear Dot filter'), 'close');
+    dotClear.dataset.key = 'dot-clear';
+    dotClear.addEventListener('click', () => { setDot(''); dotSelect.focus(); });
+    const dotHint = el('p', 'hint hx-dot-hint');
+    dotHint.id = 'hx-dot-hint';
+    dotWrap.append(dotLabel, dotSelect, dotClear, dotHint);
+
+    const searchHint = el('p', 'hint hx-q-hint', t('메시지 본문은 찾지 않습니다. Dot이 참여한 방은 Dot 필터로 고르세요.',
+      'Message bodies are not searched. To find rooms a Dot took part in, use the Dot filter.'));
+    searchHint.id = 'hx-q-hint';
+    finder.append(searchWrap, searchHint, filters, dotWrap);
+
+    const listTools = el('div', 'hx-list-tools');
+    countLine = el('p', 'hint hx-count');
+    countLine.id = 'hx-count';
+    attrs(countLine, { 'aria-live': 'polite' });
+    const createBtn = button('small hx-create-open', t('CLI 방 만들기', 'New CLI room'), 'plus');
+    createBtn.dataset.key = 'create-open';
+    attrs(createBtn, { 'aria-expanded': 'false', 'aria-controls': 'hx-create' });
+    createBtn.addEventListener('click', () => showCreate(!S.create.open));
+    listTools.append(countLine, createBtn);
+
+    createBox = el('form', 'hx-create');
+    createBox.id = 'hx-create';
+    attrs(createBox, { hidden: true, novalidate: true, 'aria-label': t('CLI 방 만들기', 'Create a CLI room') });
+    createBox.addEventListener('submit', event => {
+      event.preventDefault();
+      createRoom();
+    });
+
+    roomList = el('ul', 'hx-rooms');
+    roomList.id = 'hx-rooms';
+    attrs(roomList, { 'aria-label': t('방', 'Rooms'), 'aria-busy': 'false' });
+    roomList.addEventListener('keydown', event => {
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      const items = [...roomList.querySelectorAll('.hx-room-btn')];
+      const at = items.indexOf(document.activeElement);
+      if (at < 0) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+        : Math.max(0, Math.min(items.length - 1, at + (event.key === 'ArrowDown' ? 1 : -1)));
+      items[next]?.focus();
+    });
+
+    pager = el('nav', 'hx-pager');
+    attrs(pager, { 'aria-label': t('방 목록 페이지', 'Room list pages') });
+
+    listPane.append(finder, listTools, createBox, roomList, pager);
+
+    detailPane = el('div', 'hx-detail-pane');
+    attrs(detailPane, { role: 'region', 'aria-label': t('방 기록', 'Room record'), 'aria-busy': 'false' });
+
+    body.append(listPane, detailPane);
+    section.append(head, evidence, notice, body);
+    const projects = $('projects');
+    if (projects) projects.after(section);
+    else appEl.append(section);
+
+    // Other ways out of this view: the projects button, a room choice, Alt+P. Leaving for the
+    // project chooser shows the chooser, even when it was already open underneath.
+    const fleetShowing = () => typeof window.madangFleet?.showing === 'function' && window.madangFleet.showing() === true;
+    $('projects-toggle')?.addEventListener('click', event => {
+      if (!S.open) return;
+      close(false);
+      if (fleetShowing()) event.stopImmediatePropagation();
+    }, true);
+    $('rooms')?.addEventListener('change', () => { if (S.open) close(false); });
+
+    // Window capture runs before the project chooser's document listener, so keys meant for this
+    // view never also reach the chooser hidden underneath.
+    window.addEventListener('keydown', event => {
+      if (!S.ctx || appEl.hidden || event.defaultPrevented || document.querySelector('dialog[open]')) return;
+      const typing = event.target.closest?.('input, textarea, select, [contenteditable="true"]');
+      if (!typing && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.code === 'KeyH') {
+        if (!allowed()) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (S.open) close();
+        else show();
+      } else if (S.open && event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyP') {
+        close(false);
+        if (fleetShowing()) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      } else if (S.open && event.key === 'Escape') {
+        event.stopPropagation();
+        // A search box with text clears itself first.
+        if (typing && event.target.type === 'search' && event.target.value) return;
+        event.preventDefault();
+        if (S.manage.confirm) { disarm(); return; }
+        if (event.target.id === 'hx-note') { dropNote(); return; }
+        if (createBox.contains(event.target)) { showCreate(false); return; }
+        if (S.pane === 'detail' && narrow()) { backToList(); return; }
+        close();
+      } else if (S.open && event.key === '/' && !typing && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        search.focus();
+        search.select();
+      }
+    }, true);
+  }
+
+  const narrow = () => window.matchMedia?.('(max-width: 959.98px)').matches === true;
+
+  // ---------- show / hide ----------
+
+  function sync() {
+    if (!S.built) build();
+    if (!entry) return;
+    const ok = allowed();
+    entry.hidden = !ok;
+    if (projectsEntry) projectsEntry.hidden = !ok;
+    if (projectsHint) {
+      // Signed out: nothing. Signed in without approval: say where the history is and who may open it.
+      projectsHint.hidden = !S.ctx;
+      projectsHint.dataset.allowed = String(ok);
+      projectsHint.textContent = ok
+        ? t('닫거나 보관한 방은 ‘전체 기록 보기’에 있습니다.',
+          'Closed and archived rooms are under ‘Open full history’.')
+        : t('닫거나 보관한 방은 전체 기록에 있습니다. 전체 기록은 ‘작업 지시와 승인’ 기기에서만 열 수 있습니다.',
+          'Closed and archived rooms are in the full history. Only a device with ‘Assign and approve’ can open it.');
+    }
+    if (!ok && S.open) close(false);
+  }
+
+  function show() {
+    if (!S.ctx || !allowed()) return;
+    build();
+    if (!S.open) S.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    S.open = true;
+    const appEl = $('app');
+    appEl.dataset.history = 'open';
+    section.hidden = false;
+    entry.setAttribute('aria-pressed', 'true');
+    window.scrollTo(0, 0);
+    section.focus({ preventScroll: true });
+    if (!S.list.loaded) loadList();
+    else renderList();
+    if (S.detail) renderDetail();
+    else renderEmptyDetail();
+  }
+
+  // What is still being read arrives all the same: the view shown again fits the search words and filters in it.
+  function close(focusBack = true) {
+    if (!S.open) return;
+    S.open = false;
+    delete $('app').dataset.history;
+    section.hidden = true;
+    entry.setAttribute('aria-pressed', 'false');
+    S.manage.confirm = '';
+    if (focusBack) {
+      const back = S.returnFocus && document.contains(S.returnFocus) && !S.returnFocus.closest('[hidden]') ? S.returnFocus : entry;
+      back.focus?.();
+    }
+  }
+
+  function reset() {
+    listReads.drop();
+    roomReads.drop();
+    S.list = blankList();
+    S.detail = null;
+    S.tab = 'handover';
+    S.kind = '';
+    S.pane = 'list';
+    S.msg = '';
+    S.manage = { busy: false, confirm: '', error: '' };
+    S.create = { open: false, error: '' };
+    S.notes.clear();
+    S.reviewBusy = '';
+    S.expanded.clear();
+    known.clear();
+    if (!S.built) return;
+    search.value = '';
+    for (const input of filters.querySelectorAll('input')) input.checked = input.value === 'all';
+    dotSelect.replaceChildren();
+    dotWrap.hidden = true;
+    roomList.replaceChildren();
+    detailPane.replaceChildren();
+    pager.replaceChildren();
+    createBox.hidden = true;
+    setNotice('');
+  }
+
+  function setNotice(text, tone = '') {
+    S.msg = text;
+    S.msgTone = tone;
+    if (!notice) return;
+    setText(notice, text);
+    notice.dataset.tone = tone;
+  }
+
+  // ---------- server calls ----------
+
+  function query(params) {
+    return Object.entries(params).filter(([, v]) => v !== '' && v != null)
+      .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(String(v))).join('&');
+  }
+
+  async function call(path, payload, ctrl) {
+    const ctx = S.ctx;
+    if (!ctx) throw Object.assign(new Error('stopped'), { status: 0, code: 'stopped' });
+    try {
+      return await ctx.request(path, payload, ctrl);
+    } catch (err) {
+      if (err?.status === 401 && S.ctx === ctx) ctx.expired?.();
+      throw err;
+    }
+  }
+
+  async function loadList() {
+    if (!S.ctx) return;
+    S.list.loading = true;
+    S.list.error = '';
+    renderList();
+    try {
+      const at = ++asked, data = await listReads.ask(off => call('history?' + query({ state: S.list.state, q: S.list.q, dot: S.list.dot, offset: S.list.offset }), null, off));
+      if (!data) return;
+      const rooms = list(data.rooms).map(summary).filter(Boolean);
+      for (const room of rooms) learn(room, at);
+      follow(S.detail);
+      S.list.dots = dotList(data.dots);
+      S.list.rooms = rooms.map(r => r.job);
+      S.list.more = data.more === true;
+      S.list.loadedAt = new Date();
+      S.list.stale = false;
+      S.list.loaded = true;
+    } catch (err) {
+      S.list.error = err?.status === 400 && S.list.dot ? dotRefused(S.list.dot) : errorText(err);
+      S.list.stale = S.list.loaded;
+    }
+    S.list.loading = false;
+    renderList();
+    if (S.detail) renderDetail();
+    refreshed();
+  }
+  // Asked for from inside the list. What was pressed there goes or is switched off, so the first room takes the focus.
+  async function loadListFrom(offset = S.list.offset) {
+    const back = whenBack();
+    S.list.offset = offset;
+    await loadList();
+    back(roomList.querySelector('.hx-room-btn'), false);
+  }
+
+  // back: how the focus gets to the record, taken when the room was chosen.
+  async function openRoom(job, back = whenBack()) {
+    if (!S.ctx) return;
+    if (!S.detail || S.detail.job !== job || S.detail.dot !== S.list.dot) {
+      S.detail = blankDetail(job, S.list.dot);
+      S.tab = 'handover';
+      S.kind = '';
+      S.expanded.clear();
+      S.manage.confirm = '';
+      S.manage.error = '';
+    }
+    S.pane = 'detail';
+    if (narrow()) window.scrollTo(0, 0);
+    renderList();
+    await loadDetail();
+    if (S.detail?.job === job) back(detailPane.querySelector('.hx-detail-title'), false);
+  }
+
+  // Loads the latest page. Older pages the viewer already loaded stay, merged by seq.
+  async function loadDetail() {
+    const d = S.detail;
+    if (!d) return;
+    // An older page on its way is given up: it might not reach up to this latest one.
+    Object.assign(d, { loading: true, error: '', older: false });
+    renderDetail();
+    try {
+      const at = ++asked, data = await roomReads.ask(off => call('history-room?' + query({ job: d.job, dot: d.dot, before: 0 }), null, off));
+      if (!data) return;
+      const room = summary(data.room);
+      if (!room) throw Object.assign(new Error('bad'), { status: 0, code: 'history_unavailable' });
+      const fresh = list(data?.messages).map(message).filter(Boolean).sort((a, b) => a.seq - b.seq);
+      // Sequence numbers are server wide, so a room's messages are not numbered one after another.
+      // Older pages the viewer loaded stay only when this latest page reaches back into them.
+      const newest = d.messages.length ? d.messages[d.messages.length - 1].seq : -Infinity;
+      const overlap = !!d.loadedAt && data?.more === true && fresh.length > 0 && fresh[0].seq <= newest;
+      if (overlap) {
+        const kept = d.messages.filter(m => m.seq < fresh[0].seq);
+        d.messages = [...kept, ...fresh];
+        d.incomplete = d.incomplete || data?.incomplete === true;
+      } else {
+        d.messages = fresh;
+        d.more = data?.more === true;
+        d.before = num(data?.before);
+        d.incomplete = data?.incomplete === true;
+      }
+      d.room = room;
+      learn(room, at);
+      follow(d);
+      d.workers = list(data?.workers).filter(w => w && typeof w.id === 'string').map(w => ({
+        id: w.id.slice(0, 80), state: str(w.state, 32), open: count(w.open), undelivered: count(w.undelivered),
+        openIds: Array.isArray(w.open) ? w.open.map(String) : [], lastContactAt: str(w.lastContactAt, 64) || null
+      }));
+      // This room's Dot workers (each belongs to this room alone).
+      const seenWorker = new Set();
+      d.dotWorkers = list(data?.dotWorkers).map(roomWorker)
+        .filter(w => w && !seenWorker.has(w.id) && seenWorker.add(w.id)).slice(0, 64);
+      // Marks and the reviewable list belong to this revision of the room (room.lastSeq).
+      d.reviewed = ids(data?.reviewed);
+      d.reviewable = ids(data?.reviewable);
+      d.loadedAt = new Date();
+    } catch (err) {
+      d.error = err?.status === 400 && d.dot ? dotRefused(d.dot) : errorText(err);
+    }
+    d.loading = false;
+    renderDetail();
+    renderList();
+    refreshed();
+  }
+
+  async function loadOlder() {
+    const d = S.detail;
+    if (!d || d.loading || d.older || !d.more || d.before == null) return;
+    const back = whenBack();
+    d.older = true;
+    d.olderError = '';
+    renderDetail();
+    try {
+      const at = ++asked, data = await roomReads.ask(off => call('history-room?' + query({ job: d.job, dot: d.dot, before: d.before }), null, off));
+      if (!data) return;
+      // An older page also carries the room's marks and reviewable list for the revision it was read at.
+      // Newer revision: the room moved on, so the marks held here belong to a revision that no longer
+      // exists; drop them and read the latest page again instead of mixing revisions.
+      const room = summary(data.room);
+      if (room) learn(room, at);
+      if (behind(d)) {
+        d.reviewed = new Set();
+        d.reviewable = new Set();
+        setTimeout(() => { if (S.detail === d && !d.loading) loadDetail(); });
+      } else if (room) {
+        d.reviewed = ids(data.reviewed);
+        d.reviewable = ids(data.reviewable);
+      }
+      const seen = new Set(d.messages.map(m => m.seq));
+      const older = list(data.messages).map(message).filter(m => m && !seen.has(m.seq));
+      d.messages = [...older, ...d.messages].sort((a, b) => a.seq - b.seq);
+      d.more = data.more === true;
+      d.before = num(data.before);
+      if (data.incomplete === true) d.incomplete = true;
+      setNotice(older.length
+        ? t('이전 기록 ' + older.length + '개를 불러왔습니다.', 'Loaded ' + older.length + ' older ' + (older.length === 1 ? 'message.' : 'messages.'))
+        : t('더 불러올 이전 기록이 없습니다.', 'No older messages to load.'));
+    } catch (err) {
+      d.olderError = errorText(err);
+    }
+    d.older = false;
+    renderDetail();
+    back(control('older') || $('hx-panel'));
+  }
+
+  // One Dot filter for the list and the open room. Changing it reads the room again from its latest
+  // page, so filtered and unfiltered pages never mix in one record.
+  function setDot(value) {
+    const dot = LABEL.test(value) ? value : '';
+    if (dot === S.list.dot) return;
+    S.list.dot = dot;
+    S.list.offset = 0;
+    loadList();
+    if (S.detail) {
+      S.detail = blankDetail(S.detail.job, dot);
+      S.kind = '';
+      S.manage.confirm = '';
+      setNotice(dot ? t('보낸 이나 받는 이가 정확히 ' + dot + '인 메시지만 봅니다.', 'Showing only messages from or to exactly ' + dot + '.')
+        : t('Dot 필터를 지웠습니다. 모든 메시지를 봅니다.', 'Dot filter cleared. Showing all messages.'));
+      loadDetail();
+    } else setNotice('');
+  }
+
+  const READING = t('최신 기록을 불러오는 중…', 'Loading the latest history…');
+  function reloadAll() {
+    setNotice(READING);
+    loadList();
+    loadDetail();
+  }
+  // That word stands until nothing is being read any more, whatever else was asked for meanwhile.
+  function refreshed() {
+    if (S.msg === READING && !S.list.loading && !S.detail?.loading)
+      setNotice(S.list.error || S.detail?.error || behind(S.detail) ? '' : t('최신 기록을 불러왔습니다.', 'Loaded the latest history.'));
+  }
+
+  // One change at a time, in either place; both are drawn again when it is over.
+  function setBusy(busy) {
+    S.manage.busy = busy;
+    renderDetail();
+    renderCreate();
+  }
+  // An answer that finds another room open says which room it is about.
+  const named = (d, text) => S.detail?.job === d.job ? text : aboutRoom(d.room.name || d.job, text);
+
+  // Create, note, close and reopen, for mail rooms only.
+  async function manage(action, extra = {}) {
+    const d = S.detail;
+    if (!d?.room || S.manage.busy) return;
+    if (d.room.source !== 'mail') {
+      S.manage.error = ERRORS.get('history_readonly');
+      renderDetail();
+      return;
+    }
+    S.manage.error = '';
+    const from = document.activeElement, back = whenBack();
+    setBusy(true);
+    try {
+      await call('history-manage', {
+        action, job: d.room.job, ...extra,
+        expectedSeq: d.room.lastSeq, expectedState: d.room.rawState ?? d.room.state, expectedNote: d.room.rawNote
+      });
+      S.manage.confirm = '';
+      if (action === 'note') S.notes.delete(d.job);
+      setNotice(named(d, action === 'close' ? t('방을 닫았습니다.', 'Room closed.') : action === 'reopen' ? t('방을 다시 열었습니다.', 'Room reopened.')
+        : t('메모를 저장했습니다.', 'Note saved.')), 'ok');
+      await Promise.all([loadDetail(), loadList()]);
+    } catch (err) {
+      const text = errorText(err, t('바꾸지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not change the room. Try again in a moment.'));
+      if (S.detail?.job === d.job) S.manage.error = text;
+      else setNotice(named(d, text), 'error');
+      if (err?.code === 'history_changed') {
+        S.manage.confirm = '';
+        await Promise.all([loadDetail(), loadList()]);
+      }
+    } finally {
+      setBusy(false);
+      back(from.isConnected ? from : control('note-edit'));
+    }
+  }
+
+  // The note being written in this room, if any. With nothing of the owner's at stake it follows the stored note.
+  function noteOf(d) {
+    const note = S.notes.get(d.job), stored = d.room.rawNote ?? '';
+    if (note && note.from !== stored && (note.text === note.from || note.text.trim() === stored)) Object.assign(note, { text: stored, from: stored });
+    return note;
+  }
+  // Lets go of it, but not while it is being saved: nobody knows yet whether that works.
+  function dropNote() {
+    if (S.manage.busy) return;
+    S.notes.delete(S.detail.job);
+    S.manage.error = '';
+    renderDetail();
+    control('note-edit').focus({ preventScroll: true });
+  }
+  function disarm() {
+    const cancelled = document.activeElement === control('manage-cancel');
+    S.manage.confirm = '';
+    renderDetail();
+    if (cancelled) control('manage-go').focus({ preventScroll: true });
+  }
+
+  function showCreate(open) {
+    if (S.manage.busy) return;
+    S.create = { open, error: '' };
+    renderCreate();
+    (open ? createBox.querySelector('input') : listPane.querySelector('.hx-create-open')).focus();
+  }
+  async function createRoom() {
+    if (S.manage.busy) return;
+    const jobInput = createBox.querySelector('[name="job"]'), noteInput = createBox.querySelector('[name="note"]');
+    const job = jobInput.value.trim(), note = noteInput.value.trim();
+    let problem = '';
+    if (!job) problem = t('방 이름을 입력하세요.', 'Enter a room name.');
+    else if (RESERVED.test(job)) problem = t('console/ 로 시작하는 이름은 작업 콘솔 전용입니다.', 'Names starting with console/ are reserved for the work console.');
+    else if (!JOB.test(job)) problem = t('방 이름은 영문, 숫자, _ . - / 로 1–96자이며 영문이나 숫자로 시작합니다.', 'Room names are 1–96 letters, digits, _ . - / and start with a letter or digit.');
+    else if (note.length > NOTE_MAX) problem = t('메모는 ' + NOTE_MAX + '자까지입니다.', 'Notes are up to ' + NOTE_MAX + ' characters.');
+    S.create.error = problem;
+    if (problem) {
+      renderCreate();
+      jobInput.setAttribute('aria-invalid', 'true');
+      jobInput.focus();
+      return;
+    }
+    const at = S.detail, rooms = S.list, back = whenBack();
+    setBusy(true);
+    try {
+      await call('history-manage', { action: 'create', job, note });
+      S.create.open = false;
+      jobInput.value = '';
+      noteInput.value = '';
+      setNotice(t('CLI 방 ' + job + '을(를) 만들었습니다.', 'Created CLI room ' + job + '.'), 'ok');
+      S.list.offset = 0;
+      await loadList();
+      // Unless another room was chosen or looked for meanwhile.
+      if (S.detail === at && S.list === rooms) await openRoom(job, back);
+    } catch (err) {
+      S.create.error = errorText(err, t('방을 만들지 못했습니다.', 'Could not create the room.'));
+    } finally {
+      setBusy(false);
+      back();
+    }
+  }
+
+  async function review(m, reviewed) {
+    const d = S.detail;
+    // Never on a partial record: a Dot filter hides replies, and a stale or failed read may be an old revision.
+    if (!d?.room || S.reviewBusy || filtered(d) || behind(d) || d.error) return;
+    // Never on a control step, an unverified worker task or a message kept as a record only.
+    const facts = analyze(d);
+    if (settled(m) || facts.control.has(m.id) || facts.tasks.get(m.id)?.hold) return;
+    const back = whenBack();
+    S.reviewBusy = m.id;
+    renderDetail();
+    try {
+      await call('history-review', { job: d.room.job, instruction: m.id, reviewed, expectedSeq: d.room.lastSeq });
+      setNotice(named(d, reviewed ? t('#' + m.id + ' 검토함으로 표시했습니다.', 'Marked #' + m.id + ' as reviewed.')
+        : t('#' + m.id + ' 검토 표시를 지웠습니다.', 'Cleared the review mark on #' + m.id + '.')), 'ok');
+      await loadDetail();
+    } catch (err) {
+      setNotice(named(d, errorText(err, t('검토 표시를 바꾸지 못했습니다.', 'Could not change the review mark.'))), 'error');
+      if (err?.code === 'history_changed') await loadDetail();
+    } finally {
+      S.reviewBusy = '';
+      renderDetail();
+      back();
+    }
+  }
+
+  // ---------- room derived facts (only from the loaded record; nothing is assumed beyond it) ----------
+
+  function analyze(d) {
+    const byId = new Map(d.messages.map(m => [m.id, m]));
+    const rootOf = m => {
+      for (let i = 0; m && i < 12; i++) {
+        if (m.kind === 'INSTRUCTION' && owner(m)) return m;
+        m = m.replyTo ? byId.get(m.replyTo) : null;
+      }
+      return null;
+    };
+    const instructions = d.messages.filter(m => m.kind === 'INSTRUCTION' && owner(m));
+    const linked = new Map(instructions.map(m => [m.id, []]));
+    const unlinkedDone = [];
+    for (const m of d.messages) {
+      if (owner(m) && m.kind === 'INSTRUCTION') continue;
+      const root = rootOf(m.replyTo ? byId.get(m.replyTo) : null);
+      if (root) linked.get(root.id).push({ m, how: 'reply' });
+      else if (m.kind === 'DONE' && !m.replyTo && !m.superseded && !settled(m)) unlinkedDone.push(m);
+    }
+    // A DONE with no reply target finishes the sender's earlier instructions (the server's rule), except
+    // those kept as a record only.
+    for (const done of unlinkedDone) {
+      for (const root of instructions)
+        if (root.seq < done.seq && !root.superseded && !settled(root) && (root.to === 'all' || root.to === done.from)) linked.get(root.id).push({ m: done, how: 'order' });
+    }
+    const status = new Map();
+    for (const i of instructions) {
+      const replies = linked.get(i.id).filter(x => !x.m.superseded);
+      const fromRecipient = replies.filter(x => i.to === 'all' || x.m.from === i.to);
+      const last = k => [...fromRecipient].reverse().find(x => x.m.kind === k)?.m || null;
+      const done = last('DONE');
+      const report = last('REPORT'), blocked = last('BLOCKED'), question = last('QUESTION'), ack = last('ACK');
+      const latest = fromRecipient.length ? fromRecipient[fromRecipient.length - 1].m : null;
+      let state = 'open';
+      // Kept as a record only: never done, never reviewable.
+      if (settled(i)) state = i.disposition;
+      else if (i.superseded) state = 'superseded';
+      else if (done) state = 'done';
+      else if (latest?.kind === 'BLOCKED') state = 'blocked';
+      else if (latest?.kind === 'QUESTION') state = 'question';
+      else if (report) state = 'report';
+      else if (ack) state = 'ack';
+      else if (!i.deliveredAt && i.to !== 'all') state = 'undelivered';
+      status.set(i.id, { state, done, report, blocked, question, latest });
+    }
+    const th = threadFacts(instructions, linked, byId, status);
+    // Questions to the owner without a later owner answer to them.
+    const answered = new Set(d.messages.filter(m => m.kind === 'ANSWER' && owner(m) && m.replyTo && !m.superseded).map(m => m.replyTo));
+    const openQuestions = d.messages.filter(m => m.kind === 'QUESTION' && !owner(m) && !m.superseded && !settled(m) && !answered.has(m.id)
+      && (m.to === 'pc' || m.to === 'all' || m.to === 'room'));
+    // Each sender's latest material message, and latest REPORT.
+    const latestBy = new Map(), reportBy = new Map();
+    for (const m of d.messages) {
+      if (owner(m) || m.superseded || settled(m)) continue;
+      latestBy.set(m.from, m);
+      if (m.kind === 'REPORT') reportBy.set(m.from, m);
+    }
+    // An answered BLOCKED is no longer active attention, the same as an answered question.
+    const blockedNow = [...latestBy.values()].filter(m => m.kind === 'BLOCKED' && !settled(m) && !answered.has(m.id));
+    const allDones = d.messages.filter(m => m.kind === 'DONE' && !m.superseded);
+    // A DONE that does not count is a record only, kept apart from Done.
+    const historicalDones = allDones.filter(settled);
+    // A Dot's DONE to a dispatch control instruction is a report, never finished work.
+    const controlDone = m => !owner(m) && m.thread && m.thread.phase !== 'task';
+    const dispatchDones = allDones.filter(m => !settled(m) && controlDone(m) && m.thread.phase === 'dispatch');
+    // A worker DONE the server did not verify waits apart from Done: it is not finished work.
+    const unverifiedDones = allDones.filter(m => !settled(m) && !controlDone(m) && unverifiedDone(m));
+    const dones = allDones.filter(m => !settled(m) && !controlDone(m) && !unverifiedDone(m));
+    const ownerActive = d.messages.filter(m => owner(m) && ['INSTRUCTION', 'ANSWER'].includes(m.kind) && !m.superseded && !settled(m));
+    // The server's reviewable list decides this, including instructions outside the loaded pages; a loaded
+    // control step, unverified worker task or message kept as a record only is taken out of it.
+    const needsReview = filtered(d) ? [] : [...d.reviewable].filter(id => !d.reviewed.has(id) && !settled(byId.get(id))
+      && !th.control.has(id) && !th.tasks.get(id)?.hold)
+      .sort((a, b) => a.slice(1) - b.slice(1));
+    return { byId, instructions, linked, status, openQuestions, reportBy, blockedNow, dones, historicalDones,
+      ownerActive, needsReview, dispatchDones, unverifiedDones, ...th };
+  }
+
+  // ---------- Dot worker facts ----------
+
+  // First 8 and last 6 characters of an ID.
+  const shortId = v => v.length > 16 ? v.slice(0, 8) + '…' + v.slice(-6) : v;
+
+  // Dispatch instructions are control steps of a Dot worker, never work. A worker task is finished only by
+  // the worker DONE the server verified. Attention items come from the same record.
+  function threadFacts(instructions, linked, byId, status) {
+    const control = new Map(), dispatches = new Map(), tasks = new Map(), attention = [];
+    for (const i of instructions) {
+      const th = i.thread;
+      if (!th) continue;
+      const s = status.get(i.id);
+      if (settled(i)) continue;
+      if (th.phase === 'dispatch') {
+        control.set(i.id, 'dispatch');
+        // A worker's dispatch report is the Dot's own DONE to the control instruction; it stays a report.
+        const reported = (linked.get(i.id) || []).some(x => !x.m.superseded && x.m.kind === 'DONE' && dotReport(x.m, th));
+        let key = 'waiting', text = t('전달 기다리는 중 · Dot이 아직 보고하지 않았습니다', 'Waiting for dispatch · the Dot has not reported yet'), tone = 'quiet';
+        // The server's recorded outcome (rejected, failed or uncertain) wins over a control DONE: such a dispatch never succeeded.
+        if (i.superseded || th.dispatchState === 'withdrawn') [key, text, tone] = ['withdrawn', t('전달 지시를 철회했습니다', 'Dispatch withdrawn'), 'muted'];
+        else if (['unknown', 'rejected'].includes(th.dispatchState)) [key, text, tone] = ['unknown', t('전달 확인 안 됨 · 다시 보내지 말고 방 기록의 전달 시각을 확인하세요',
+          'Dispatch not confirmed · do not send again; check the delivery time in the room record'), 'warn'];
+        else if (reported || th.dispatchState === 'sent') [key, text, tone] = ['dispatched', t('전달 보고됨 · 작업 완료 아님', 'Dispatch reported · not work completion'), 'probe'];
+        dispatches.set(i.id, { key, text, tone });
+        s.state = key === 'dispatched' ? 'dispatched' : 'control';
+      } else {
+        // A Dot worker task: each answer continuation is a new dispatch of the same task.
+        // Green and review need the server-verified worker DONE (WORKER_FINISHES); nothing else finishes it.
+        const replies = (linked.get(i.id) || []).map(x => x.m).filter(m => !m.superseded);
+        const answers = replies.filter(m => owner(m) && m.kind === 'ANSWER' && m.thread?.phase === 'answer');
+        const latest = answers.length ? answers[answers.length - 1].thread : th;
+        const dispatch = latest.dispatch ? byId.get(latest.dispatch) || null : null;
+        const report = dispatch ? (linked.get(dispatch.id) || []).map(x => x.m).find(m => !m.superseded && m.kind === 'DONE' && dotReport(m, th)) || null : null;
+        const verified = s.state === 'done' && s.done?.thread?.envelopeVerified === true;
+        let hold = '';
+        if (s.state === 'done' && !verified) hold = t('서버가 확인한 작업자 완료가 아닙니다. 이 작업자의 연결과 전달 차례가 맞는 완료만 완료로 셉니다.',
+          'It is not a worker DONE the server verified. Only a DONE matching this worker’s connection and dispatch counts.');
+        tasks.set(i.id, { th: { ...th, dispatchState: latest.dispatchState }, dispatch, report, hold, verified, answers });
+        if (i.superseded) continue;
+        const name = workerName(th.worker);
+        if (['unknown', 'rejected'].includes(latest.dispatchState) && s.state !== 'done') attention.push(['warn', t(name + ' — 전달 확인 안 됨 · 다시 보내지 말고 방 기록의 전달 시각을 확인하세요',
+          name + ' — dispatch not confirmed · do not send again; check the delivery time in the room record'), [i.id]]);
+        if (s.state === 'done' && !verified) attention.push(['quiet', t(name + ' — 완료가 확인되지 않았습니다 · 작업 완료로 세지 않음',
+          name + ' — the DONE is not verified · not counted as finished work'), [s.done.id]]);
+      }
+    }
+    return { control, dispatches, tasks, threadAttention: attention };
+  }
+  // The Dot's report on a dispatch: a DONE from the Dot label or its control identity, or one the server tied to the dispatch.
+  function dotReport(m, th) {
+    return !owner(m) && (m.from === th.dot || DOT_AGENT_ID.test(m.from) || m.thread?.phase === 'dispatch');
+  }
+
+  // ---------- painting: list ----------
+
+  function badge(text, tone, title) {
+    const b = el('span', 'hx-badge', text);
+    if (tone) b.dataset.tone = tone;
+    if (title) b.title = title;
+    return b;
+  }
+  const stateBadge = s => badge(ROOM_STATES.get(s) || s, s === 'open' ? 'live' : s === 'archived' ? 'muted' : 'quiet');
+  const sourceBadge = s => badge(SOURCES.get(s)?.[0] || s, 'source-' + s, SOURCES.get(s)?.[1]);
+
+  function renderList() {
+    if (!S.built) return;
+    section.dataset.pane = S.pane;
+    const L = S.list;
+    roomList.setAttribute('aria-busy', String(L.loading));
+    listPane.setAttribute('aria-busy', String(L.loading));
+    const items = [];
+    if (L.loading && !L.rooms.length) {
+      for (let i = 0; i < 4; i++) items.push(attrs(el('li', 'hx-skeleton'), { 'aria-hidden': 'true' }));
+    }
+    for (const r of L.rooms.map(latest)) {
+      const li = el('li', 'hx-room');
+      li.dataset.key = r.job;
+      const b = el('button', 'hx-room-btn');
+      b.type = 'button';
+      b.dataset.key = 'room:' + r.job;
+      if (S.detail?.job === r.job) b.setAttribute('aria-current', 'true');
+      const top = el('span', 'hx-room-top');
+      if (r.name) b.append(el('span', 'hx-room-name', r.name));
+      if (!r.name || !madeUp(r.job)) top.append(el('span', 'hx-job', r.job));
+      top.append(stateBadge(r.state), sourceBadge(r.source));
+      const meta = el('span', 'hx-room-meta');
+      meta.append(el('span', null, r.state === 'archived'
+        ? t('메시지 ' + integer.format(r.messages) + '개였음 · 내용 삭제됨', 'Had ' + integer.format(r.messages) + (r.messages === 1 ? ' message' : ' messages') + ' · content deleted')
+        : t('메시지 ' + integer.format(r.messages) + '개', integer.format(r.messages) + (r.messages === 1 ? ' message' : ' messages'))));
+      meta.append(el('span', 'hx-dot', '·'));
+      const created = el('span');
+      if (r.lastAt) created.append(t('마지막 메시지 ', 'Last message '), stamp(r.lastAt));
+      else created.append(t('만듦 ', 'Created '), stamp(r.createdAt));
+      meta.append(created);
+      if (r.closedAt) {
+        meta.append(el('span', 'hx-dot', '·'));
+        const closed = el('span');
+        closed.append(t('닫음 ', 'Closed '), stamp(r.closedAt));
+        meta.append(closed);
+      }
+      b.append(top);
+      if (r.note) b.append(el('span', 'hx-room-note', r.note));
+      b.append(meta);
+      on(b, 'click', () => openRoom(r.job));
+      li.append(b);
+      items.push(li);
+    }
+    if (!L.loading && L.loaded && !L.rooms.length && !L.error) items.push(emptyList(L));
+    if (L.error) {
+      const li = el('li', 'hx-error');
+      attrs(li, { role: 'alert' });
+      li.append(icon('warn', 16), el('span', null, L.error + (L.stale ? ' ' + t('아래 목록은 이전에 불러온 것입니다.', 'The list below is from an earlier load.') : '')));
+      const retry = button('small', t('다시 시도', 'Try again'));
+      retry.dataset.key = 'list-retry';
+      on(retry, 'click', () => loadListFrom());
+      li.append(retry);
+      if (L.dot) {
+        const clear = button('small', t('Dot 필터 지우기', 'Clear Dot filter'));
+        clear.dataset.key = 'list-dot-clear';
+        on(clear, 'click', () => { setDot(''); dotSelect.focus(); });
+        li.append(clear);
+      }
+      items.unshift(li);
+    }
+    redraw(roomList, items);
+
+    // Count and freshness
+    let text = '';
+    if (L.loading) text = t('불러오는 중…', 'Loading…');
+    else if (L.loaded) {
+      const from = L.rooms.length ? L.offset + 1 : 0, to = L.offset + L.rooms.length;
+      text = L.rooms.length
+        ? !L.offset && !L.more ? t('방 ' + to + '개', to + (to === 1 ? ' room' : ' rooms')) : t(from + '–' + to + '번째 방' + (L.more ? ' · 더 있음' : ''), 'Rooms ' + from + '–' + to + (L.more ? ' · more available' : ''))
+        : t('방 0개', 'No rooms');
+      if (L.dot) text += t(' · ' + L.dot + ' 참여 방', ' · rooms with ' + L.dot);
+      if (L.loadedAt) text += t(' · ' + fmt(L.loadedAt, 'clock') + ' 기준', ' · as of ' + fmt(L.loadedAt, 'clock'));
+      if (L.stale) text += t(' · 최신 아님', ' · may be out of date');
+    }
+    setText(countLine, text);
+    countLine.dataset.stale = String(L.stale);
+
+    // Pages
+    const prev = button('small', t('이전 50개', 'Previous 50'));
+    prev.dataset.key = 'prev';
+    prev.disabled = L.loading || L.offset === 0;
+    on(prev, 'click', () => loadListFrom(Math.max(0, S.list.offset - PAGE)));
+    const next = button('small', t('다음 50개', 'Next 50'));
+    next.dataset.key = 'next';
+    next.disabled = L.loading || !L.more;
+    on(next, 'click', () => loadListFrom(S.list.offset + PAGE));
+    const page = el('span', 'hint hx-page', t((Math.floor(L.offset / PAGE) + 1) + '쪽', 'Page ' + (Math.floor(L.offset / PAGE) + 1)));
+    pager.hidden = L.offset === 0 && !L.more;
+    redraw(pager, [prev, page, next]);
+    renderDotFilter();
+    renderCreate();
+  }
+
+  // Offered only when the server names its Dot labels. A chosen label the server no longer lists
+  // stays selectable so it can be seen and cleared.
+  function renderDotFilter() {
+    const L = S.list;
+    const labels = L.dots ? [...L.dots] : [];
+    if (L.dot && !labels.includes(L.dot)) labels.push(L.dot);
+    dotWrap.hidden = !L.dots && !L.dot;
+    if (dotWrap.hidden) return;
+    const wanted = [''].concat(labels);
+    const have = [...dotSelect.options].map(o => o.value);
+    if (have.join('\n') !== wanted.join('\n')) {
+      dotSelect.replaceChildren(new Option(t('모든 보낸 이·받는 이', 'Everyone (no Dot filter)'), ''));
+      for (const label of labels)
+        dotSelect.add(new Option(L.dots?.includes(label) ? label : t(label + ' (연결 안 됨)', label + ' (not connected)'), label));
+    }
+    dotSelect.value = L.dot;
+    dotWrap.dataset.active = String(!!L.dot);
+    dotWrap.querySelector('.hx-dot-clear').hidden = !L.dot;
+    dotWrap.querySelector('.hx-dot-hint').textContent = L.dot
+      ? t('보낸 이나 받는 이가 정확히 ' + L.dot + '인 메시지가 있는 방만 보입니다. 그 Dot의 Dot 작업자 메시지도 포함됩니다. 비슷한 이름(예: ' + L.dot + '1)은 다른 Dot이라 빠집니다. 방을 열면 그 메시지만 보입니다.',
+        'Only rooms with messages from or to exactly ' + L.dot + ', including its Dot workers’ messages. Similar labels such as ' + L.dot + '1 are different Dots and are left out. Opening a room shows only those messages.')
+      : L.dots.length
+        ? t('Dot을 고르면 그 Dot이 보내거나 받은 메시지가 있는 방과 메시지만 봅니다. 이름이 정확히 같아야 합니다.',
+          'Choose a Dot to see only rooms and messages it sent or received. The label must match exactly.')
+        : t('이 서버에 연결된 Dot이 없습니다.', 'No Dot is connected to this server.');
+    dotSelect.disabled = !L.dots?.length && !L.dot;
+  }
+
+  // Says why the list is empty and offers the one change that would undo it.
+  function emptyList(L) {
+    const li = el('li', 'hx-empty');
+    const pristine = !L.q && !L.dot && L.state === 'all';
+    if (L.offset > 0) {
+      li.append(el('p', 'hx-empty-title', t('이 쪽에는 이제 방이 없습니다.', 'This page has no rooms now.')),
+        el('p', 'hx-empty-text', t('그 사이 방 목록이 바뀌었습니다.', 'The room list changed in the meantime.')));
+      const first = button('small', t('첫 쪽으로', 'Go to the first page'));
+      first.dataset.key = 'first-page';
+      on(first, 'click', () => loadListFrom(0));
+      li.append(first);
+      return li;
+    }
+    if (pristine) {
+      li.append(el('p', 'hx-empty-title', t('서버에 아직 방이 없습니다.', 'The server has no rooms yet.')),
+        el('p', 'hx-empty-text', t('작업 콘솔, Dot·CLI 워크플로, 메일 에이전트가 방을 만들면 여기에 나옵니다. 닫히거나 보관된 뒤에도 남습니다.',
+          'Rooms appear here once the work console, a Dot or CLI workflow, or a mail agent creates one, and stay after they are closed or archived.')));
+      return li;
+    }
+    li.append(el('p', 'hx-empty-title', t('조건에 맞는 방이 없습니다.', 'No rooms match.')));
+    const why = el('ul', 'hx-empty-why');
+    const STATE = new Map(STATE_FILTERS);
+    if (L.q) why.append(el('li', null, t('프로젝트, PC, 방 이름, 메모에 “' + L.q + '”이(가) 들어간 방이 없습니다. 메시지 본문은 찾지 않습니다.',
+      'No project, PC, room name or note contains “' + L.q + '”. Message bodies are not searched.')));
+    if (L.dot) why.append(el('li', null, t('보낸 이나 받는 이가 정확히 ' + L.dot + '이거나 그 Dot 작업자인 메시지가 있는 방이 없습니다. ' + L.dot + '1 같은 비슷한 이름은 포함되지 않습니다.',
+      'No room has messages from or to exactly ' + L.dot + ' or its Dot workers. Similar labels such as ' + L.dot + '1 are not included.')));
+    if (L.state !== 'all') why.append(el('li', null, t('상태가 ‘' + STATE.get(L.state) + '’인 방만 보고 있습니다.',
+      'Only ' + STATE.get(L.state).toLowerCase() + ' rooms are shown.')));
+    li.append(why);
+    const actions = el('div', 'hx-actions');
+    const act = (key, label, fn) => {
+      const b = button('small', label);
+      b.dataset.key = key;
+      on(b, 'click', fn);
+      actions.append(b);
+    };
+    if (L.q) act('clear-q', t('검색어 지우기', 'Clear search'), () => {
+      search.value = '';
+      S.list.q = '';
+      S.list.offset = 0;
+      loadList();
+      search.focus();
+    });
+    if (L.dot) act('clear-dot', t('Dot 필터 지우기', 'Clear Dot filter'), () => { setDot(''); dotSelect.focus(); });
+    if (L.state !== 'all') act('clear-state', t('모든 상태 보기', 'Show all states'), () => {
+      S.list.state = 'all';
+      for (const input of filters.querySelectorAll('input')) input.checked = input.value === 'all';
+      loadListFrom(0);
+    });
+    if ([L.q, L.dot, L.state !== 'all'].filter(Boolean).length > 1) act('clear', t('모두 지우기', 'Clear all'), () => {
+      search.value = '';
+      S.list.q = '';
+      S.list.state = 'all';
+      for (const input of filters.querySelectorAll('input')) input.checked = input.value === 'all';
+      if (S.list.dot) setDot('');
+      else { S.list.offset = 0; loadList(); }
+      search.focus();
+    });
+    li.append(actions);
+    return li;
+  }
+
+  function renderCreate() {
+    if (!S.built) return;
+    const { open, error } = S.create, { busy } = S.manage;
+    createBox.hidden = !open;
+    const opener = listPane.querySelector('.hx-create-open');
+    opener.setAttribute('aria-expanded', String(open));
+    opener.disabled = busy;
+    if (!open) return;
+    const existing = createBox.querySelector('[name="job"]');
+    if (!existing) {
+      const jobLabel = el('label', 'field', t('방 이름', 'Room name'));
+      jobLabel.htmlFor = 'hx-new-job';
+      const job = el('input');
+      attrs(job, { type: 'text', id: 'hx-new-job', name: 'job', maxlength: '96', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
+        placeholder: t('예) dot/release-notes', 'e.g. dot/release-notes'), 'aria-describedby': 'hx-new-job-hint hx-create-msg', required: true });
+      on(job, 'input', () => job.removeAttribute('aria-invalid'));
+      const hint = el('p', 'hint', t('CLI의 리드도 같은 이름으로 쓰는 방입니다. console/ 로 시작하는 이름은 쓸 수 없습니다. 영문, 숫자, _ . - / 1–96자.',
+        'A room that a lead on the command line can use under the same name. Names cannot start with console/. 1–96 letters, digits, _ . - /'));
+      hint.id = 'hx-new-job-hint';
+      const noteLabel = el('label', 'field', t('메모 (선택)', 'Note (optional)'));
+      noteLabel.htmlFor = 'hx-new-note';
+      const note = el('input');
+      attrs(note, { type: 'text', id: 'hx-new-note', name: 'note', maxlength: String(NOTE_MAX), autocomplete: 'off' });
+      const msg = el('p', 'form-msg hx-create-msg');
+      msg.id = 'hx-create-msg';
+      attrs(msg, { role: 'alert' });
+      const actions = el('div', 'hx-actions');
+      const cancel = button('quiet small', t('취소', 'Cancel'));
+      on(cancel, 'click', () => showCreate(false));
+      const submit = el('button', 'primary small', t('만들기', 'Create'));
+      submit.type = 'submit';
+      actions.append(cancel, submit);
+      createBox.append(jobLabel, job, hint, noteLabel, note, msg, actions);
+    }
+    setText(createBox.querySelector('.hx-create-msg'), error);
+    // Nothing is typed into a form that is on its way.
+    for (const input of createBox.querySelectorAll('input')) input.readOnly = busy;
+    for (const b of createBox.querySelectorAll('button')) b.disabled = busy;
+    createBox.querySelector('button[type="submit"]').setAttribute('aria-busy', String(busy));
+  }
+
+  function backToList() {
+    S.pane = 'list';
+    section.dataset.pane = 'list';
+    const current = S.detail && [...roomList.querySelectorAll('.hx-room-btn')].find(b => b.dataset.key === 'room:' + S.detail.job);
+    (current || search).focus();
+  }
+
+  // ---------- painting: detail ----------
+
+  // Whose record the pane shows. What was unfolded in one does not go over to another.
+  let painted = null;
+  const control = key => detailPane.querySelector('[data-key="' + key + '"]');
+
+  function renderEmptyDetail() {
+    painted = null;
+    const box = el('div', 'hx-placeholder');
+    box.append(icon('archive', 28), el('p', null, t('왼쪽 목록에서 방을 고르면 작업자, 남은 일, 타임라인과 인계 내용이 여기에 나옵니다.',
+      'Choose a room to see its workers, outstanding work, timeline and handover here.')),
+    el('p', 'hint', t('닫힌 방은 상태에서 ‘닫힘’을, 보관된 방은 ‘보관됨’을 고르세요. 이름이나 메모로도 찾을 수 있습니다.',
+      'For closed rooms choose Closed; for archived rooms choose Archived. You can also search by name or note.')));
+    detailPane.replaceChildren(box);
+  }
+
+  function renderDetail() {
+    if (!S.built) return;
+    const d = S.detail;
+    if (!d) return renderEmptyDetail();
+    detailPane.setAttribute('aria-busy', String(d.loading));
+    const inside = detailPane.contains(document.activeElement);
+    if (painted !== d) detailPane.replaceChildren();
+    painted = d;
+    redraw(detailPane, paintDetail(d));
+    // What was pressed is gone with what it was about: the focus goes to the top of the record.
+    if (inside && !detailPane.contains(document.activeElement)) detailPane.querySelector('.hx-detail-title').focus({ preventScroll: true });
+  }
+
+  function paintDetail(d) {
+    const parts = [];
+    const head = el('header', 'hx-detail-head');
+    const back = button('quiet small hx-back', t('방 목록', 'Room list'), 'back');
+    back.dataset.key = 'back';
+    on(back, 'click', () => backToList());
+    const name = d.room?.name || '';
+    const title = el('h2', 'hx-detail-title', name || d.job);
+    if (name) title.dataset.named = 'true';
+    attrs(title, { tabindex: '-1' });
+    head.append(back, title);
+    const r = d.room;
+    if (name && !madeUp(d.job)) head.append(el('p', 'hx-job hx-detail-job', d.job));
+    if (r) {
+      const badges = el('p', 'hx-badges');
+      badges.append(stateBadge(r.state), sourceBadge(r.source));
+      head.append(badges);
+      const facts = el('dl', 'hx-facts');
+      const fact = (k, v) => { facts.append(el('dt', null, k)); const dd = el('dd'); dd.append(v); facts.append(dd); };
+      fact(t('만든 때', 'Created'), stamp(r.createdAt, 'full'));
+      fact(t('닫은 때', 'Closed'), r.closedAt ? stamp(r.closedAt, 'full') : el('span', 'hx-none', '—'));
+      fact(t('메시지', 'Messages'), document.createTextNode(integer.format(r.messages) + t('개 · 마지막 번호 ', ' · last seq ') + r.lastSeq));
+      fact(t('메모', 'Note'), r.note ? el('span', 'hx-note-text', r.note) : el('span', 'hx-none', t('없음', 'None')));
+      if (d.dotWorkers.length) workerFacts(d, fact);
+      head.append(facts);
+    }
+    parts.push(head);
+
+    // Freshness and completeness: what this record is and is not.
+    const flags = el('div', 'hx-flags');
+    if (d.loading && !d.loadedAt) flags.append(flag('info', t('방 기록을 불러오는 중…', 'Loading the room record…')));
+    if (d.error) {
+      const f = flag('warn', d.error + (d.loadedAt ? ' ' + t('아래는 ' + fmt(d.loadedAt, 'clock') + '에 불러온 기록입니다.', 'Below is the record loaded at ' + fmt(d.loadedAt, 'clock') + '.') : ''), 'error');
+      attrs(f, { role: 'alert' });
+      const retry = button('small', t('다시 시도', 'Try again'));
+      retry.dataset.key = 'detail-retry';
+      on(retry, 'click', () => loadDetail());
+      f.append(retry);
+      flags.append(f);
+    } else if (behind(d)) {
+      const f = flag('warn', t('이 방에 새 기록이 있습니다. 새로고침하면 최신 기록을 봅니다.', 'This room has newer records. Refresh to see them.'), 'stale');
+      const again = button('small', t('새로고침', 'Refresh'));
+      again.dataset.key = 'detail-refresh';
+      on(again, 'click', () => loadDetail());
+      f.append(again);
+      flags.append(f);
+    }
+    if (d.dot) {
+      const f = flag('info', t('Dot 필터: 보낸 이나 받는 이가 정확히 ' + d.dot + '인 메시지만 보입니다. 인계, 지시와 보고, 주의 항목도 이 메시지만으로 만들었으므로 방 전체가 아닙니다. 검토 표시는 필터를 지운 뒤에 할 수 있습니다.',
+          'Dot filter: only messages from or to exactly ' + d.dot + '. Handover, instructions and attention are built from these messages only, not the whole room. Clear the filter to mark reviews.'), 'filter');
+      const clear = button('small', t('Dot 필터 지우기', 'Clear Dot filter'));
+      clear.dataset.key = 'detail-dot-clear';
+      on(clear, 'click', () => setDot(''));
+      f.append(clear);
+      flags.append(f);
+    }
+    if (d.loadedAt) {
+      if (r?.state === 'archived') flags.append(flag('warn', t('보관된 방입니다. 보관할 때 서버가 메시지를 지우고 요약(상태, 날짜, 메모, 메시지 ' + integer.format(r.messages) + '개였음)만 남겼습니다. 지시, 보고, 완료의 내용은 볼 수 없고 검토 표시도 할 수 없습니다.',
+        'Archived room. The server deleted its messages when it was archived and kept only the summary (state, dates, note, and that it had ' + integer.format(r.messages) + (r.messages === 1 ? ' message' : ' messages') + '). Instructions, reports and DONEs cannot be shown, and review marks are not available.'), 'partial'));
+      else if (d.incomplete) flags.append(flag('warn', t('기록 일부가 빠져 있습니다. 서버에 남지 않았거나 정리된 메시지가 있어, 아래 연결과 상태가 완전하지 않을 수 있습니다.',
+        'Part of this history is missing. Some messages were not kept or were cleaned up, so links and states below may be incomplete.'), 'partial'));
+      if (d.more) flags.append(flag('info', t('지금은 최근 기록만 불러왔습니다. 그보다 이전 메시지는 타임라인에서 더 불러올 수 있으며, 그 전까지 요약은 불러온 범위만 반영합니다.',
+        'Only recent messages are loaded. Load older ones in the timeline; until then summaries cover only what is loaded.'), 'partial'));
+      flags.append(flag('info', t(fmt(d.loadedAt, 'full') + ' 기준 보관 기록입니다.', 'Stored record as of ' + fmt(d.loadedAt, 'full') + '.'), 'evidence'));
+    }
+    parts.push(flags);
+
+    if (r) parts.push(manageBox(d));
+
+    if (d.loadedAt) {
+      const facts = analyze(d);
+      const tabs = el('div', 'hx-tabs');
+      attrs(tabs, { role: 'tablist', 'aria-label': t('방 기록 보기', 'Room record views') });
+      const panel = el('div', 'hx-panel');
+      attrs(panel, { role: 'tabpanel', id: 'hx-panel', tabindex: '0' });
+      for (const [key, label] of TABS) {
+        const tab = el('button', 'hx-tab');
+        tab.type = 'button';
+        tab.id = 'hx-tab-' + key;
+        tab.dataset.key = 'tab:' + key;
+        attrs(tab, { role: 'tab', 'aria-selected': String(S.tab === key), 'aria-controls': 'hx-panel', tabindex: S.tab === key ? '0' : '-1' });
+        tab.append(el('span', null, label));
+        const n = key === 'handover' ? facts.openQuestions.length + facts.blockedNow.length + facts.needsReview.length
+          + facts.threadAttention.length
+          : key === 'work' ? facts.instructions.length : key === 'timeline' ? d.messages.length : d.workers.length;
+        if (n) tab.append(el('span', 'hx-tab-count', integer.format(n)));
+        on(tab, 'click', () => { S.tab = key; renderDetail(); });
+        on(tab, 'keydown', event => {
+          const i = TABS.findIndex(x => x[0] === key);
+          let j = null;
+          if (event.key === 'ArrowRight') j = (i + 1) % TABS.length;
+          else if (event.key === 'ArrowLeft') j = (i - 1 + TABS.length) % TABS.length;
+          else if (event.key === 'Home') j = 0;
+          else if (event.key === 'End') j = TABS.length - 1;
+          if (j == null) return;
+          event.preventDefault();
+          S.tab = TABS[j][0];
+          renderDetail();
+          $('hx-tab-' + S.tab)?.focus();
+        });
+        tabs.append(tab);
+      }
+      panel.setAttribute('aria-labelledby', 'hx-tab-' + S.tab);
+      if (S.tab === 'handover') panel.append(...handoverView(d, facts));
+      else if (S.tab === 'work') panel.append(...workView(d, facts));
+      else if (S.tab === 'timeline') panel.append(...timelineView(d, facts));
+      else panel.append(...workersView(d));
+      parts.push(tabs, panel);
+    }
+    return parts;
+  }
+
+  function flag(ic, text, tone = 'info') {
+    const p = el('p', 'hx-flag');
+    p.dataset.key = 'flag:' + tone;
+    p.dataset.tone = tone;
+    p.append(icon(ic, 16), el('span', null, text));
+    return p;
+  }
+
+  function manageBox(d) {
+    const r = d.room;
+    const box = el('section', 'hx-manage');
+    attrs(box, { 'aria-label': t('방 관리', 'Room management') });
+    if (r.source !== 'mail') {
+      box.append(el('p', 'hint', r.source === 'console'
+        ? t('콘솔 방은 작업 콘솔의 프로젝트와 방에서 관리합니다. 여기서는 기록만 봅니다.', 'Console rooms are managed in Projects and rooms. This view only shows their history.')
+        : t('워크플로 방은 그 워크플로가 관리합니다. 여기서는 기록만 봅니다.', 'Workflow rooms are managed by their workflow. This view only shows their history.')));
+      // No dead end: the console room's own management is one press away (app.js opens it, or the chooser).
+      if (r.source === 'console' && typeof S.ctx?.manageRoom === 'function') {
+        const go = el('a', 'hx-goto-manage', t('프로젝트와 방에서 관리 →', 'Manage in Projects and rooms →'));
+        attrs(go, { href: '#/room/' + encodeURIComponent(d.job), 'data-key': 'goto-manage' });
+        on(go, 'click', event => {
+          event.preventDefault();
+          S.ctx.manageRoom(d.job);
+        });
+        box.append(go);
+      }
+      return box;
+    }
+    box.append(el('h3', 'hx-h3', t('방 관리', 'Room management')));
+    if (r.state === 'open' && S.ctx?.isOpen?.(d.job)) {
+      const go = el('a', 'hx-goto-manage', t('콘솔에서 방 열기 →', 'Open the room in the console →'));
+      attrs(go, { href: '#/room/' + encodeURIComponent(d.job), 'data-key': 'goto-room' });
+      on(go, 'click', event => {
+        event.preventDefault();
+        window.madangHistory?.hide?.();
+        S.ctx.openRoom(d.job);
+      });
+      box.append(go);
+    }
+    const { busy } = S.manage, note = noteOf(d), stored = r.rawNote ?? '', changed = !!note && note.from !== stored;
+    if (note) {
+      const form = el('form', 'hx-note-form');
+      attrs(form, { novalidate: true });
+      const label = el('label', 'field', t('메모', 'Note'));
+      label.htmlFor = 'hx-note';
+      const input = el('input');
+      attrs(input, { type: 'text', id: 'hx-note', maxlength: String(NOTE_MAX), autocomplete: 'off', 'aria-describedby': 'hx-note-changed hx-manage-msg' });
+      // Drawn again on a change of tab, a refresh or a refusal: what was typed stays. Nothing is typed into a note that is being saved.
+      input.value = note.text;
+      input.readOnly = busy;
+      on(input, 'input', event => { note.text = event.currentTarget.value; });
+      input.dataset.key = 'note-input';
+      const actions = el('div', 'hx-actions');
+      const cancel = button('quiet small', t('취소', 'Cancel'));
+      cancel.dataset.key = 'note-cancel';
+      cancel.disabled = busy;
+      on(cancel, 'click', dropNote);
+      const save = el('button', 'primary small', t('메모 저장', 'Save note'));
+      save.type = 'submit';
+      save.dataset.key = 'note-save';
+      save.disabled = busy || changed;
+      save.setAttribute('aria-busy', String(busy));
+      actions.append(cancel, save);
+      form.append(label, input, actions);
+      const send = () => {
+        const text = note.text.trim();
+        if (text.length > NOTE_MAX) {
+          S.manage.error = t('메모는 ' + NOTE_MAX + '자까지입니다.', 'Notes are up to ' + NOTE_MAX + ' characters.');
+          renderDetail();
+          return;
+        }
+        manage('note', { note: text });
+      };
+      on(form, 'submit', event => {
+        event.preventDefault();
+        send();
+      });
+      // Another note was saved since this one was started: shown, never written over unseen. Below the buttons, which stay where they are.
+      if (changed) {
+        const ask = flag('warn', t('쓰는 사이 메모가 바뀌었습니다. 지금 메모: ', 'The note changed while you were writing. Note now: ')
+          + (stored ? '“' + stored + '”' : t('없음', 'None')), 'stale');
+        attrs(ask, { id: 'hx-note-changed', role: 'alert' });
+        const keep = button('small', t('지금 메모 두기', 'Keep the new note'));
+        keep.dataset.key = 'note-keep';
+        on(keep, 'click', dropNote);
+        const replace = button('small', t('내 메모로 바꾸기', 'Replace with mine'));
+        replace.dataset.key = 'note-replace';
+        on(replace, 'click', () => { note.from = stored; send(); });
+        keep.disabled = replace.disabled = busy;
+        ask.append(keep, replace);
+        form.append(ask);
+      }
+      box.append(form);
+    } else {
+      const row = el('div', 'hx-actions');
+      const edit = button('small', r.note ? t('메모 바꾸기', 'Edit note') : t('메모 추가', 'Add note'));
+      edit.dataset.key = 'note-edit';
+      edit.disabled = busy;
+      on(edit, 'click', () => {
+        S.notes.set(d.job, { text: stored, from: stored });
+        S.manage.confirm = '';
+        S.manage.error = '';
+        renderDetail();
+        $('hx-note')?.focus();
+      });
+      row.append(edit);
+      const action = r.state === 'open' ? 'close' : r.state === 'closed' ? 'reopen' : '';
+      if (action) {
+        const armed = S.manage.confirm === action;
+        const go = button('small hx-' + action + (armed ? ' hx-armed' : ''),
+          armed ? (action === 'close' ? t('정말 닫기', 'Yes, close') : t('정말 다시 열기', 'Yes, reopen'))
+            : action === 'close' ? t('방 닫기', 'Close room') : t('다시 열기', 'Reopen'));
+        go.dataset.key = 'manage-go';
+        go.disabled = busy;
+        go.setAttribute('aria-busy', String(busy));
+        if (armed) go.setAttribute('aria-describedby', 'hx-confirm-text');
+        on(go, 'click', () => {
+          if (!armed) { S.manage.confirm = action; S.manage.error = ''; renderDetail(); return; }
+          manage(action);
+        });
+        row.append(go);
+        if (armed) {
+          const cancel = button('quiet small', t('취소', 'Cancel'));
+          cancel.dataset.key = 'manage-cancel';
+          on(cancel, 'click', disarm);
+          row.append(cancel);
+        }
+      }
+      box.append(row);
+      if (S.manage.confirm) {
+        const p = el('p', 'hint hx-confirm', S.manage.confirm === 'close'
+          ? t('닫으면 에이전트가 이 방으로 메일을 보내지 못합니다. 기록은 남고 다시 열 수 있습니다. 한 번 더 눌러 확인하세요.',
+            'Closing stops agents from sending mail to this room. The history stays and you can reopen it. Press again to confirm.')
+          : t('다시 열면 에이전트가 이 방으로 다시 메일을 보낼 수 있습니다. 한 번 더 눌러 확인하세요.',
+            'Reopening lets agents send mail to this room again. Press again to confirm.'));
+        p.id = 'hx-confirm-text';
+        box.append(p);
+      }
+      if (r.state === 'archived') box.append(el('p', 'hint', t('보관된 방은 바꿀 수 없습니다.', 'Archived rooms cannot be changed.')));
+    }
+    const msg = el('p', 'form-msg', changed ? '' : S.manage.error);
+    msg.id = 'hx-manage-msg';
+    attrs(msg, { role: 'alert' });
+    box.append(msg);
+    return box;
+  }
+
+  // A link to a message: opens the timeline at it, or says it is not loaded.
+  function ref(d, id, label) {
+    const m = d.messages.find(x => x.id === id);
+    const b = button('hx-ref', (label || '#') + id, 'link');
+    b.dataset.key = 'ref:' + id + ':' + (label || '');
+    if (!m) {
+      b.disabled = true;
+      b.title = t('불러온 범위 밖의 메시지입니다.', 'This message is outside the loaded range.');
+      b.append(el('span', 'sr', t(' (불러오지 않음)', ' (not loaded)')));
+      return b;
+    }
+    b.setAttribute('aria-label', t('타임라인에서 #' + id + ' 보기', 'Show #' + id + ' in the timeline'));
+    on(b, 'click', () => jumpTo(id));
+    return b;
+  }
+  function jumpTo(id) {
+    S.tab = 'timeline';
+    S.kind = '';
+    renderDetail();
+    const node = $('hx-m-' + cssId(id));
+    if (node) {
+      node.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      node.focus({ preventScroll: true });
+      node.classList.add('hx-flash');
+      setTimeout(() => node.classList.remove('hx-flash'), 1600);
+    }
+  }
+  const cssId = id => String(id).replace(/[^A-Za-z0-9_-]/g, '_');
+
+  function who(id) {
+    if (id === 'pc') return t('소유자(PC)', 'Owner (PC)');
+    if (id === 'all') return t('모두', 'Everyone');
+    if (id === 'room') return t('방 기록', 'Room');
+    // A Dot worker mails under its worker ID; show its alias and the shortened ID.
+    if (WORKER_ID.test(id)) {
+      const w = S.detail?.dotWorkers.find(x => x.id === id);
+      return w ? workerName(w) : shortId(id);
+    }
+    if (DOT_AGENT_ID.test(id)) return t('Dot 제어 · ', 'Dot control · ') + shortId(id);
+    return id;
+  }
+
+  function miniMessage(d, m, extra, f) {
+    const card = el('article', 'hx-mini');
+    card.dataset.key = m.id;
+    card.dataset.kind = m.kind;
+    if (settled(m)) card.dataset.disposition = m.disposition;
+    if (unverifiedDone(m)) card.dataset.unverified = 'true';
+    const line = el('p', 'hx-mini-head');
+    line.append(kindBadge(m), el('span', 'hx-who', who(m.from) + ' → ' + who(m.to)), stamp(m.at));
+    line.append(ref(d, m.id));
+    if (extra) line.append(extra);
+    if (f) line.append(...evidenceBadges(m));
+    card.append(line, bodyText(m, true));
+    return card;
+  }
+
+  // What a message is in the room record: kept as a record only (never green), or its Dot worker chips.
+  function evidenceBadges(m) {
+    if (settled(m)) return [dispositionBadge(m)];
+    return threadBadges(m);
+  }
+  function dispositionBadge(m) {
+    const [label, why] = DISPOSITIONS.get(m.disposition);
+    const b = badge(label, 'muted', why);
+    b.dataset.disposition = m.disposition;
+    return b;
+  }
+
+  // ---------- painting: Dot workers ----------
+
+  // data-evidence says where a value comes from: 'room' (this room record confirms it) or 'dot' (the Dot
+  // reported it). Only 'room' elements may be green.
+  function evidence(n, from) { n.dataset.evidence = from; return n; }
+  // A Dot worker: its alias, or the shortened worker ID; one that checks is named after the worker whose result it checks. Never green.
+  const workerName = w => w.checks ? t(workerName(w.checks) + '의 확인 작업자', workerName(w.checks) + '’s checker') : w.alias ? w.alias : shortId(w.id);
+  // What the page may say about a worker's model: what was requested, not verified.
+  const modelText = w => w.model ? t(w.model + ' · 요청한 값(실제는 미확인)', w.model + ' · requested (not verified)') : t('요청값 없음 · 실제는 미확인', 'Not requested · not verified');
+  const modelNote = w => t('모델: ', 'Model: ') + modelText(w);
+  function workerChip(w) {
+    const b = badge(t(workerName(w) + ' · Dot 작업자', workerName(w) + ' · Dot worker'), 'worker', modelNote(w));
+    b.dataset.worker = w.id;
+    return b;
+  }
+  // The effort the lead requested; the Dot never reports the effort it ran with, so it is never green.
+  function effortChip(w) {
+    if (!w.effort) return [];
+    const b = badge(w.effort, 'effort', t('요청한 추론 수준 · 미확인', 'Requested effort · not verified'));
+    b.dataset.effort = w.effort;
+    return [b];
+  }
+  const lineage = w => w.dot + (w.path ? ' › ' + w.path : '');
+  // A room made in the console has a made-up ID behind its name.
+  const madeUp = job => /^console\/p[0-9a-f]{32}$/.test(job);
+
+  // Room header: the Dot workers of this room, by alias and Dot › /root/… path. Nothing about other rooms.
+  function workerFacts(d, fact) {
+    const box = el('span', 'hx-worker-facts');
+    for (const w of d.dotWorkers) {
+      const row = el('span', 'hx-worker-fact', workerName(w) + (w.effort ? ' · ' + w.effort : '') + ' (' + w.dot + ')');
+      row.dataset.worker = w.id;
+      row.title = modelNote(w);
+      box.append(row);
+    }
+    fact(t('Dot 작업자', 'Dot workers'), box);
+  }
+
+  // Chips on one message: what it is for a Dot worker. Material stays material; these only name the evidence.
+  function threadBadges(m) {
+    return m.thread ? workerBadges(m, m.thread) : [];
+  }
+
+  // Dispatch controls stay neutral reports; a task, an answer continuation and the worker's replies name the
+  // worker and its requested effort. Only the server-verified DONE is green.
+  function workerBadges(m, th) {
+    const out = [];
+    if (th.phase === 'dispatch') {
+      if (owner(m) && m.kind === 'INSTRUCTION') out.push(badge(t('전달 지시', 'Dispatch instruction'), 'probe'));
+      else if (!owner(m) && m.kind === 'DONE') out.push(badge(t('전달 보고 · 작업 완료 아님', 'Dispatch report · not completion'), 'probe'));
+      return out;
+    }
+    if (owner(m)) {
+      if (th.phase === 'answer' && m.kind === 'ANSWER') out.push(badge(t('답변 이어 보냄', 'Answer continuation'), 'muted'));
+      else if (th.phase !== 'task' || m.kind !== 'INSTRUCTION') return out;
+      out.push(workerChip(th.worker), ...effortChip(th.worker));
+      return out;
+    }
+    if (m.from !== th.workerId) return out;
+    out.push(workerChip(th.worker), ...effortChip(th.worker));
+    if (m.kind === 'DONE') {
+      // The server matched this worker's Dot binding, the live task and its dispatch generation: a room fact.
+      if (th.envelopeVerified) out.push(evidence(badge(t(th.dot + ' 작업자 확인됨', 'Worker verified through ' + th.dot), 'ok'), 'room'));
+      else out.push(evidence(badge(t('확인 안 된 완료 · 작업 완료로 세지 않음', 'Unverified DONE · not counted as finished work'), 'probe'), 'dot'));
+    }
+    return out;
+  }
+
+  // What is unfolded, for when its tab is shown again.
+  const unfolded = (event, key) => { S.expanded[event.currentTarget.open ? 'add' : 'delete'](key); };
+  // Layer 3: collapsed by default.
+  function techDetails(key, nodes) {
+    const box = el('details', 'hx-tech');
+    box.dataset.key = 'tech:' + key;
+    if (S.expanded.has('tech:' + key)) box.open = true;
+    on(box, 'toggle', event => unfolded(event, 'tech:' + key));
+    const sum = el('summary', null, t('기술 정보', 'Technical details'));
+    box.append(sum, ...nodes);
+    return box;
+  }
+  // Dispatch instructions are made by the server with each task; they are folded into one drawer.
+  function dispatchDrawer(d, list, f) {
+    const box = el('details', 'hx-control');
+    box.dataset.key = 'control';
+    if (S.expanded.has('control')) box.open = true;
+    on(box, 'toggle', event => unfolded(event, 'control'));
+    const sum = el('summary');
+    sum.append(el('span', null, t('Dot 작업자 제어 지시 · 작업 아님 (' + list.length + ')', 'Dot worker control instructions · not work (' + list.length + ')')),
+      el('span', 'hint hx-control-hint', t('서버가 작업 지시와 함께 만든 전달 지시', 'Dispatch instructions the server made with each task')));
+    box.append(sum);
+    const ul = el('ul', 'hx-control-list');
+    for (const i of list) {
+      const th = i.thread, x = f.dispatches.get(i.id);
+      const li = el('li', 'hx-control-item');
+      li.dataset.key = i.id;
+      li.dataset.state = x.key;
+      li.dataset.control = 'dispatch';
+      const head = el('p', 'hx-work-head');
+      head.append(badge(x.text, x.tone), el('span', 'hx-who', '→ ' + who(i.to)), stamp(i.at), ref(d, i.id));
+      head.append(workerChip(th.worker), ...effortChip(th.worker));
+      if (th.task) head.append(el('span', null, t('짝 지시', 'Paired with')), ref(d, th.task),
+        badge(t('서버가 #' + th.task + ' 지시와 함께 만듦', 'Created by the server with #' + th.task), 'muted'));
+      li.append(head);
+      const said = el('p', 'hx-thread-line');
+      evidence(said, 'dot');
+      if (th.dispatchState === 'sent') said.append(badge(t('followup_task 접수됨 (Dot 보고)', 'followup_task accepted (Dot reported)'), 'muted'));
+      else if (['unknown', 'rejected'].includes(th.dispatchState)) said.append(badge(t('전달 확인 안 됨 · 다시 보내지 말고 방 기록의 전달 시각을 확인하세요',
+        'Dispatch not confirmed · do not send again; check the delivery time in the room record'), 'warn'));
+      said.append(el('span', 'hint', t('서버가 준 안내문은 지시 번호만 담습니다. 작업 내용은 작업자가 방에서 직접 읽습니다.',
+        'The server’s note carries only the instruction ID. The worker reads the work from the room itself.')));
+      li.append(said);
+      ul.append(li);
+    }
+    box.append(ul, el('p', 'hint', t('followup_task 성공은 작업자에게 초인종을 울렸다는 Dot의 보고일 뿐입니다. 지시를 읽었는지는 전달 시각으로 봅니다.',
+      'A followup_task success is only the Dot’s report that the worker was woken. Whether the instruction was read shows in the delivery time.')));
+    return box;
+  }
+
+  // One line on a task card: the Dot's dispatch report (Dot reported) and the worker's read (room record).
+  function deliveryLine(i, x) {
+    const th = x.th;
+    const p = el('p', 'hx-thread-line hx-delivery');
+    p.dataset.key = 'delivery:' + i.id;
+    p.append(el('span', 'hx-thread-k', t('전달', 'Dispatch')));
+    const said = el('span', 'hx-said');
+    evidence(said, 'dot');
+    if (th.dispatchState === 'sent') {
+      const at = x.report?.at ? fmt(x.report.at, 'clock') : '';
+      said.textContent = at ? t('Dot이 ' + at + '에 전달을 보고함 (Dot 보고)', 'The Dot reported it at ' + at + ' (Dot reported)')
+        : t('Dot이 전달을 보고함 (Dot 보고)', 'The Dot reported it (Dot reported)');
+      said.dataset.tone = 'muted';
+    } else if (['unknown', 'rejected'].includes(th.dispatchState)) {
+      said.textContent = t('전달 확인 안 됨 · 다시 보내지 말고 방 기록의 전달 시각을 확인하세요', 'Dispatch not confirmed · do not send again; check the delivery time in the room record');
+      said.dataset.tone = 'warn';
+    } else if (th.dispatchState === 'withdrawn') {
+      said.textContent = t('전달 지시를 철회했습니다', 'Dispatch withdrawn');
+      said.dataset.tone = 'muted';
+    } else {
+      said.textContent = t('전달 기다리는 중 · Dot이 아직 보고하지 않았습니다', 'Waiting for dispatch · the Dot has not reported yet');
+      said.dataset.tone = 'quiet';
+    }
+    p.append(said);
+    const worker = who(th.workerId || i.to);
+    if (i.deliveredAt) {
+      const read = el('span', 'hx-read');
+      evidence(read, 'room');
+      read.append(el('span', null, t(' · ' + worker + '이(가) ' + fmt(i.deliveredAt, 'clock') + '에 읽음', ' · ' + worker + ' read it at ' + fmt(i.deliveredAt, 'clock'))));
+      // A worker keeps green for its verified DONE alone; the read time is stated without a chip.
+      p.append(read);
+    } else p.append(el('span', 'hx-read', t(' · 지시가 기다리는 중 · 작업자가 아직 읽지 않음', ' · Instruction waiting · not read by the worker yet')));
+    return p;
+  }
+
+  // One line on a worker task card per answer continuation: the owner's answer and the question it settles.
+  // The continuation is a new dispatch of the same task, never a new task or a finished one.
+  function continuationLine(d, a, f) {
+    const p = el('p', 'hx-thread-line hx-continuation');
+    p.dataset.key = 'continuation:' + a.id;
+    p.append(el('span', 'hx-thread-k', t('이어 보냄', 'Continued')));
+    p.append(el('span', null, t('소유자 답변', 'Owner answer')), ref(d, a.id));
+    const q = a.replyTo ? f.byId.get(a.replyTo) : null;
+    if (q) p.append(el('span', null, t('· 질문', '· to question')), ref(d, q.id));
+    p.append(stamp(a.at));
+    return p;
+  }
+
+  // Layer 3 of a task card: the worker ID, its lineage and the limits of what the green chip means.
+  function taskTech(i, x) {
+    return techDetails('task:' + i.id, [
+      el('p', 'hint hx-tech-note', t('작업자 ID: ', 'Worker ID: ') + x.th.worker.id),
+      el('p', 'hint hx-tech-note', t('경로: ', 'Path: ') + lineage(x.th.worker)),
+      el('p', 'hint hx-tech-note', modelNote(x.th.worker)),
+      el('p', 'hint hx-tech-note', t('작업자 상태는 Dot만 읽을 수 있습니다. 이 PC는 방 기록과 마지막 답만 봅니다.',
+        'Only the Dot can read a worker’s state. This PC sees the room record and the last reply.'))]);
+  }
+
+  function handoverView(d, f) {
+    const out = [];
+    // Attention: what the owner may need to act on, from the record alone.
+    const attention = el('section', 'hx-block hx-attention');
+    attention.append(el('h3', 'hx-h3', t('주의가 필요한 것', 'Needs attention')));
+    const items = el('ul', 'hx-attn-list');
+    const item = (tone, text, refs = []) => {
+      const li = el('li', 'hx-attn');
+      li.dataset.key = [tone, ...refs.map(x => x.dataset.key), text].join();
+      li.dataset.tone = tone;
+      li.append(el('span', null, text));
+      for (const x of refs) li.append(x);
+      items.append(li);
+    };
+    for (const q of f.openQuestions) item('ask', t(who(q.from) + '의 답 없는 질문', 'Unanswered question from ' + who(q.from)), [ref(d, q.id)]);
+    for (const b of f.blockedNow) item('warn', t(who(b.from) + ' 진행 보류 중', who(b.from) + ' is blocked'), [ref(d, b.id)]);
+    for (const w of d.workers) {
+      if (w.undelivered) item('warn', t(w.id + '에게 아직 전달되지 않은 지시 ' + w.undelivered + '개', w.undelivered + ' undelivered ' + (w.undelivered === 1 ? 'instruction' : 'instructions') + ' for ' + w.id));
+      const stateText = WORKER_STATES.get(w.state) || w.state;
+      if (w.open && ['quiet', 'never', 'released'].includes(w.state)) item('warn', t(w.id + ' — 남은 일 ' + w.open + '개, 상태: ' + stateText, w.id + ' — ' + w.open + ' outstanding, state: ' + stateText));
+    }
+    for (const [tone, text, refs] of f.threadAttention) item(tone, text, refs.map(id => ref(d, id)));
+    for (const id of f.needsReview) item('review', t('완료됐지만 검토 표시가 없는 지시', 'Done but not marked reviewed'), [ref(d, id)]);
+    if (filtered(d)) item('partial', t('Dot 필터(' + d.dot + ')가 켜져 있어 이 목록은 방 전체가 아닙니다. 검토가 필요한 지시는 필터를 지우면 보입니다.',
+      'The Dot filter (' + d.dot + ') is on, so this list does not cover the whole room. Clear it to see instructions that need review.'));
+    if (d.incomplete) item('partial', t('기록 일부가 빠져 있어 이 목록이 완전하지 않을 수 있습니다.', 'Part of the history is missing, so this list may be incomplete.'));
+    if (!items.children.length) items.append(el('li', 'hx-attn hx-calm', t('불러온 기록에서는 주의할 것이 없습니다.', 'Nothing needs attention in the loaded record.')));
+    attention.append(items);
+    out.push(attention);
+
+    // Handover, like mail_read view="handover": owner instructions and answers, DONEs, latest REPORT per sender, open questions.
+    const ho = el('section', 'hx-block');
+    ho.append(el('h3', 'hx-h3', t('인계 요약', 'Handover')));
+    ho.append(el('p', 'hint', t('소유자의 유효한 지시와 답변, 완료, 보낸 이별 마지막 보고, 답 없는 질문입니다. 교체된 메시지는 빠집니다.',
+      'Valid owner instructions and answers, DONEs, each sender’s latest REPORT and open questions. Replaced messages are left out.')));
+    const groups = [
+      [t('소유자 지시와 답변', 'Owner instructions and answers'), f.ownerActive],
+      [t('완료', 'Done'), f.dones],
+      // Kept apart from Done: a worker DONE the server has not verified.
+      [t('확인 안 된 완료 · 확인 대기 · 작업 완료 아님', 'Unverified DONEs · awaiting verification · not work completion'), f.unverifiedDones, 'unverified'],
+      // Kept apart from Done too: a Dot's report on a dispatch control instruction.
+      [t('전달 보고 · 작업 완료 아님', 'Dispatch reports · not work completion'), f.dispatchDones, 'dispatch'],
+      // A DONE after an answer the Dot refused: readable, never finished work.
+      [t('기록만 남은 완료 · 작업 완료 아님', 'DONEs kept as a record only · not work completion'), f.historicalDones, 'historical'],
+      [t('보낸 이별 마지막 보고', 'Latest report per sender'), [...f.reportBy.values()]],
+      [t('답 없는 질문', 'Open questions'), f.openQuestions]
+    ];
+    let any = false;
+    for (const [label, msgs, kind] of groups) {
+      if (!msgs.length) continue;
+      any = true;
+      const g = el('div', 'hx-group');
+      g.dataset.key = label;
+      if (kind) g.dataset.group = kind;
+      g.append(el('h4', 'hx-h4', label + ' · ' + msgs.length));
+      for (const m of msgs.slice(-20).reverse()) g.append(miniMessage(d, m, null, f));
+      if (msgs.length > 20) g.append(el('p', 'hint', t('최근 20개만 보입니다. 나머지는 타임라인에서 보세요.', 'Showing the latest 20. See the timeline for the rest.')));
+      ho.append(g);
+    }
+    if (!any) ho.append(el('p', 'hx-none', t('불러온 기록에 인계할 내용이 없습니다.', 'Nothing to hand over in the loaded record.')));
+    out.push(ho);
+    return out;
+  }
+
+  const WORK_STATES = new Map([
+    ['open', [t('진행 중', 'Open'), 'quiet']], ['done', [t('완료', 'Done'), 'ok']], ['blocked', [t('진행 보류', 'Blocked'), 'warn']],
+    ['question', [t('질문 대기', 'Question'), 'ask']], ['report', [t('보고 있음', 'Reported'), 'live']], ['ack', [t('접수됨', 'Acknowledged'), 'quiet']],
+    ['undelivered', [t('전달 안 됨', 'Not delivered'), 'warn']], ['superseded', [t('교체됨', 'Replaced'), 'muted']],
+    // Kept as a record only: neutral, never done.
+    ...[...DISPOSITIONS].map(([k, v]) => [k, [v[0], 'muted']])
+  ]);
+
+  function workView(d, f) {
+    const out = [];
+    if (!f.instructions.length) {
+      out.push(el('p', 'hx-none', filtered(d) ? t(d.dot + '에게 간 소유자 지시가 불러온 기록에 없습니다.', 'No owner instructions to ' + d.dot + ' in the loaded record.')
+        : t('불러온 기록에 소유자 지시가 없습니다.', 'No owner instructions in the loaded record.')));
+      return out;
+    }
+    if (filtered(d)) out.push(el('p', 'hint hx-filter-note', t('Dot 필터가 켜져 있어 일부 답장이 빠졌을 수 있습니다. 상태는 보이는 메시지만으로 정했고, 검토 표시는 필터를 지운 뒤에 할 수 있습니다.',
+      'The Dot filter is on, so some replies may be hidden. States come from the visible messages only; clear the filter to mark reviews.')));
+    out.push(el('p', 'hint', t('소유자 지시마다 그 지시에 답장한 메시지를 묶었습니다. 답장 대상 없이 온 완료는 서버 규칙대로 받는 이의 앞선 지시에 붙이고 “순서로 연결”로 표시합니다. 검토 표시는 서버가 검토 가능하다고 알려 준 지시에만 할 수 있습니다. 받는 이가 하나이고, 그 지시에 답장한 완료가 하나 있으며, 풀리지 않은 질문이나 보류가 없는 지시입니다. 서버가 근거를 다시 확인합니다.',
+      'Each owner instruction is grouped with the messages that reply to it. A DONE with no reply target is attached to the recipient’s earlier instruction, as the server does, and marked “by order”. Review marks apply only to instructions the server lists as reviewable: one recipient, one DONE that replies to it, and no unresolved question or block. The server checks the evidence again.')));
+    // Dispatch control instructions fold into one drawer; they are never work.
+    const dispatchList = f.instructions.filter(i => f.control.get(i.id) === 'dispatch').reverse();
+    if (dispatchList.length) out.push(dispatchDrawer(d, dispatchList, f));
+    const ol = el('ol', 'hx-work');
+    for (const i of [...f.instructions].reverse()) {
+      if (f.control.get(i.id) === 'dispatch') continue;
+      const s = f.status.get(i.id);
+      const tx = f.tasks.get(i.id);
+      const li = el('li', 'hx-work-item');
+      li.dataset.key = i.id;
+      li.dataset.state = s.state;
+      const head = el('div', 'hx-work-head');
+      let [label, tone] = WORK_STATES.get(s.state) || [s.state, 'quiet'];
+      // A worker task is green only when the server verified the worker's own DONE; an unverified one says so.
+      if (tx && s.state === 'done' && !tx.verified) {
+        tone = 'quiet';
+        label = t('완료 보고 · 확인 대기', 'DONE reported · awaiting verification');
+      }
+      const stateBadge = badge(label, tone);
+      if (tx && s.state === 'done') evidence(stateBadge, tx.verified ? 'room' : 'dot');
+      head.append(stateBadge, el('span', 'hx-who', t('→ ', '→ ') + who(i.to)));
+      if (tx) {
+        li.dataset.worker = tx.th.worker.id;
+        if (s.state === 'done') li.dataset.verified = String(tx.verified);
+        head.append(workerChip(tx.th.worker), ...effortChip(tx.th.worker));
+      }
+      head.append(stamp(i.at), ref(d, i.id));
+      if (!i.deliveredAt && i.to !== 'all') head.append(badge(t('미전달', 'Undelivered'), 'warn'));
+      li.append(head, bodyText(i, true));
+      if (tx) li.append(deliveryLine(i, tx));
+      if (tx) for (const a of tx.answers) li.append(continuationLine(d, a, f));
+
+      // Review toggle: never on a message kept as a record only or a worker task without a verified DONE, whatever the list says.
+      const reviewed = d.reviewed.has(i.id);
+      const hold = settled(i) ? DISPOSITIONS.get(i.disposition)[1] : tx?.hold;
+      if (hold) {
+        const p = el('p', 'hint hx-review-hold');
+        p.dataset.key = 'hold:' + i.id;
+        p.append(el('b', null, t('검토 표시 없음 · ', 'No review mark · ')), hold);
+        li.append(p);
+      } else if (d.reviewable.has(i.id) && !filtered(d)) {
+        const busy = S.reviewBusy === i.id;
+        const toggle = el('button', 'hx-review');
+        toggle.type = 'button';
+        toggle.dataset.key = 'review:' + i.id;
+        attrs(toggle, { 'aria-pressed': String(reviewed), 'aria-busy': String(busy) });
+        toggle.disabled = !!S.reviewBusy || d.loading || behind(d) || !!d.error;
+        toggle.append(icon('check', 16), el('span', null, reviewed ? t('검토함', 'Reviewed') : t('검토함으로 표시', 'Mark reviewed')));
+        toggle.title = reviewed ? t('다시 누르면 검토 표시를 지웁니다.', 'Press again to clear the review mark.')
+          : t('결과를 직접 확인했을 때 표시하세요. 서버가 지시와 결과의 짝을 확인합니다.', 'Mark it after you checked the result yourself. The server verifies the instruction and its result.');
+        on(toggle, 'click', () => review(i, !reviewed));
+        li.append(toggle);
+      }
+
+      const replies = f.linked.get(i.id) || [];
+      if (replies.length) {
+        const details = el('details', 'hx-replies');
+        if (S.expanded.has('w:' + i.id)) details.open = true;
+        on(details, 'toggle', event => unfolded(event, 'w:' + i.id));
+        const sum = el('summary', null, t('연결된 답장 ' + replies.length + '개', replies.length + ' linked ' + (replies.length === 1 ? 'reply' : 'replies')));
+        details.append(sum);
+        for (const x of replies) {
+          const note = x.how === 'order' ? badge(t('순서로 연결', 'by order'), 'muted', t('답장 대상 없이 온 완료입니다.', 'A DONE that names no message.')) : null;
+          const card = miniMessage(d, x.m, note, f);
+          if (x.m.superseded) card.dataset.superseded = 'true';
+          details.append(card);
+        }
+        li.append(details);
+      } else {
+        li.append(el('p', 'hint', t('아직 연결된 답장이 없습니다.', 'No linked replies yet.')));
+      }
+      if (tx) li.append(taskTech(i, tx));
+      ol.append(li);
+    }
+    out.push(ol);
+    return out;
+  }
+
+  function timelineView(d, f) {
+    const out = [];
+    const r = d.room;
+    const tools = el('div', 'hx-tl-tools');
+    const kl = el('label', 'hx-kind');
+    kl.append(el('span', null, t('종류', 'Kind')));
+    const select = el('select');
+    select.dataset.key = 'kind';
+    select.add(new Option(t('모든 종류', 'All kinds'), ''));
+    const present = [...new Set(d.messages.map(m => m.kind))];
+    for (const k of present) select.add(new Option(KINDS.get(k) || k, k));
+    select.value = present.includes(S.kind) ? S.kind : '';
+    on(select, 'change', event => { S.kind = event.currentTarget.value; renderDetail(); });
+    kl.append(select);
+    tools.append(kl);
+    out.push(tools);
+
+    if (d.more) {
+      const older = button('small hx-older', d.older ? t('이전 기록 불러오는 중…', 'Loading older messages…') : t('이전 기록 더 불러오기', 'Load older messages'));
+      older.dataset.key = 'older';
+      older.disabled = d.older || d.loading;
+      older.setAttribute('aria-busy', String(d.older));
+      on(older, 'click', () => loadOlder());
+      out.push(older);
+    } else if (d.messages.length) {
+      out.push(el('p', 'hint hx-start', d.incomplete ? t('불러올 이전 기록이 더 없습니다. 다만 빠진 기록이 있습니다.', 'No older messages to load, but some are missing.')
+        : t('방의 처음부터 모두 불러왔습니다.', 'Loaded from the start of the room.')));
+    }
+    if (d.olderError) {
+      const e = el('p', 'form-msg', d.olderError);
+      attrs(e, { role: 'alert' });
+      out.push(e);
+    }
+    const shown = d.messages.filter(m => !S.kind || m.kind === S.kind);
+    if (!shown.length) {
+      if (d.messages.length) out.push(el('p', 'hx-none', t('이 종류의 메시지가 없습니다.', 'No messages of this kind.')));
+      else if (d.dot) {
+        const empty = el('div', 'hx-empty');
+        empty.append(el('p', 'hx-empty-title', t('이 방에는 보낸 이나 받는 이가 정확히 ' + d.dot + '인 메시지가 없습니다.',
+          'This room has no messages from or to exactly ' + d.dot + '.')));
+        const clear = button('small', t('Dot 필터 지우고 모든 메시지 보기', 'Clear Dot filter and show all messages'));
+        clear.dataset.key = 'tl-dot-clear';
+        on(clear, 'click', () => setDot(''));
+        empty.append(clear);
+        out.push(empty);
+      } else out.push(el('p', 'hx-none', r?.state === 'archived'
+        ? t('보관하면서 메시지를 지웠습니다. 위의 요약만 남아 있습니다.', 'The messages were deleted when this room was archived. Only the summary above remains.')
+        : d.incomplete ? t('남아 있는 메시지가 없습니다. 정리하면서 빠졌을 수 있습니다.', 'No messages are left. They may have been cleaned up.')
+          : t('아직 기록이 없습니다.', 'No messages yet.')));
+      return out;
+    }
+    const ol = el('ol', 'hx-timeline');
+    attrs(ol, { 'aria-label': t('메시지, 오래된 것부터', 'Messages, oldest first') });
+    for (const m of shown) ol.append(timelineItem(d, m, f));
+    out.push(ol);
+    return out;
+  }
+
+  function timelineItem(d, m, f) {
+    const li = el('li', 'hx-msg');
+    li.id = 'hx-m-' + cssId(m.id);
+    li.dataset.kind = m.kind;
+    attrs(li, { tabindex: '-1', 'aria-label': kindText(m) + ' #' + m.id + ', ' + who(m.from) + ' → ' + who(m.to) });
+    if (m.superseded) li.dataset.superseded = 'true';
+    const head = el('div', 'hx-msg-head');
+    head.append(el('span', 'hx-seq', '#' + m.id), kindBadge(m),
+      el('span', 'hx-who', who(m.from) + ' → ' + who(m.to)), stamp(m.at));
+    li.append(head);
+    const meta = el('p', 'hx-msg-meta');
+    meta.append(badge(owner(m) ? t('소유자 키', 'Owner key') : t('자료', 'Material'), owner(m) ? 'owner' : 'muted',
+      owner(m) ? t('소유자(PC) 권한으로 보낸 메시지입니다.', 'Sent with the owner’s (PC) authority.')
+        : t('에이전트가 보낸 자료입니다. 지시로 취급하지 않습니다.', 'Material sent by an agent; never treated as an instruction.')));
+    if (m.replyTo) meta.append(el('span', null, t('답장 대상', 'Reply to')), ref(d, m.replyTo));
+    if (m.supersedes) meta.append(el('span', null, t('교체 대상', 'Replaces')), ref(d, m.supersedes));
+    if (m.superseded) meta.append(m.supersededBy ? ref(d, m.supersededBy, t('교체됨 → #', 'Replaced by #')) : badge(t('교체됨', 'Replaced'), 'muted'));
+    if (m.deliveredAt) {
+      const delivered = el('span', 'hx-delivered');
+      delivered.append(t('전달 ', 'Delivered '), stamp(m.deliveredAt));
+      meta.append(delivered);
+    } else if (!['room', 'pc', 'all'].includes(m.to)) meta.append(badge(t('미전달', 'Undelivered'), 'warn'));
+    if (f) {
+      if (settled(m)) li.dataset.disposition = m.disposition;
+      if (m.thread && !owner(m) && m.thread.phase !== 'task' && m.kind === 'DONE') li.dataset.control = m.thread.phase;
+      if (unverifiedDone(m)) li.dataset.unverified = 'true';
+      meta.append(...evidenceBadges(m));
+    }
+    li.append(meta, bodyText(m, false));
+    return li;
+  }
+
+  // Plain text only. Long bodies fold behind a toggle that keeps its state across repaints.
+  function bodyText(m, compact) {
+    const wrap = el('div', 'hx-text-wrap');
+    const text = el('div', 'hx-text', m.body || t('(내용 없음)', '(empty)'));
+    if (!m.body) text.classList.add('hx-none');
+    wrap.append(text);
+    const lines = m.body.split('\n').length;
+    const limit = compact ? LONG_BODY / 2 : LONG_BODY;
+    if (m.body.length > limit || lines > (compact ? 6 : LONG_LINES)) {
+      const key = (compact ? 'c:' : 'b:') + m.id;
+      const open = S.expanded.has(key);
+      text.dataset.folded = String(!open);
+      text.dataset.compact = String(compact);
+      const toggle = button('quiet small hx-fold', open ? t('접기', 'Show less') : t('전체 보기', 'Show all'));
+      toggle.dataset.key = 'fold:' + key;
+      toggle.setAttribute('aria-expanded', String(open));
+      on(toggle, 'click', () => {
+        S.expanded[open ? 'delete' : 'add'](key);
+        renderDetail();
+      });
+      wrap.append(toggle);
+    }
+    return wrap;
+  }
+
+  // Dot workers of this room: alias, kind, effort, state, Dot › /root/… path and tasks here. Neutral throughout:
+  // a worker state is never a result, the model is never claimed and no other room appears.
+  const WORDS = window.madangWords;
+  function dotWorkersBlock(d) {
+    const sec = el('section', 'hx-block hx-dot-workers');
+    sec.append(el('h3', 'hx-h3', t('Dot 작업자', 'Dot workers')));
+    const ul = el('ul', 'hx-workers');
+    for (const w of d.dotWorkers) {
+      const li = el('li', 'hx-worker hx-dot-worker');
+      li.dataset.key = li.dataset.worker = w.id;
+      if (w.state) li.dataset.state = w.state;
+      const top = el('p', 'hx-worker-top');
+      top.append(el('span', 'hx-job', workerName(w)), workerChip(w), ...effortChip(w));
+      if (w.state) top.append(badge(WORDS.worker[w.state], w.state === 'busy' ? 'live' : w.state === 'spawning' || w.state === 'failed' ? 'warn' : 'muted'));
+      if (w.attention) top.append(badge(WORDS.attention[w.attention], 'warn'));
+      const facts = el('dl', 'hx-facts hx-facts-inline');
+      const fact = (k, v) => { facts.append(el('dt', null, k)); facts.append(el('dd', null, v)); };
+      fact(t('경로', 'Path'), lineage(w));
+      if (w.ended) fact(t('끝난 이유', 'Why it ended'), w.ended);
+      fact(t('모델', 'Model'), modelText(w));
+      fact(t('이 방의 작업', 'Tasks in this room'), integer.format(w.tasks));
+      facts.append(el('dt', null, t('작업자 ID', 'Worker ID')), el('dd', 'hx-mono hx-worker-id', w.id));
+      li.append(top, facts);
+      if (w.attentionMessageId) {
+        const refs = el('p', 'hx-refs');
+        refs.append(el('span', 'hint', t('답을 기다리는 메시지', 'Waiting for an answer')), ref(d, w.attentionMessageId));
+        li.append(refs);
+      }
+      ul.append(li);
+    }
+    sec.append(ul, el('p', 'hint', t('작업자는 이 방 하나에 속합니다. 모델은 요청값일 뿐 확인할 수 없습니다. 작업자 상태는 Dot만 읽을 수 있습니다.',
+      'Each worker belongs to this room alone. Its model is only what was requested and cannot be checked. Only the Dot can read a worker’s state.')));
+    return sec;
+  }
+
+  function workersView(d) {
+    const out = [];
+    const sec = el('section', 'hx-block');
+    sec.append(el('h3', 'hx-h3', t('작업자와 남은 일', 'Workers and outstanding work')));
+    if (!d.workers.length) sec.append(el('p', 'hx-none', t('이 방에 기록된 작업자가 없습니다.', 'No workers recorded for this room.')));
+    else {
+      const ul = el('ul', 'hx-workers');
+      for (const w of d.workers) {
+        const li = el('li', 'hx-worker');
+        li.dataset.key = w.id;
+        li.dataset.state = w.state;
+        const top = el('p', 'hx-worker-top');
+        // A Dot worker in this room's roster: named by its alias, never green, and a quiet worker between
+        // tasks is normal, so no warning.
+        const dw = WORKER_ID.test(w.id) ? d.dotWorkers.find(x => x.id === w.id) || null : null;
+        const stateText = WORKER_STATES.get(w.state) || w.state || t('알 수 없음', 'Unknown');
+        top.append(el('span', 'hx-job', dw ? workerName(dw) : w.id), badge(stateText,
+          ['working', 'running', 'waiting'].includes(w.state) ? 'live' : dw ? 'muted' : w.state === 'quiet' || w.state === 'never' ? 'warn' : 'muted'));
+        if (dw) {
+          li.dataset.worker = dw.id;
+          top.append(workerChip(dw), ...effortChip(dw));
+        }
+        const facts = el('dl', 'hx-facts hx-facts-inline');
+        const fact = (k, v) => { facts.append(el('dt', null, k)); const dd = el('dd'); dd.append(v); facts.append(dd); };
+        fact(t('남은 일', 'Outstanding'), document.createTextNode(integer.format(w.open)));
+        fact(t('미전달', 'Undelivered'), document.createTextNode(integer.format(w.undelivered)));
+        fact(t('마지막 연락', 'Last contact'), stamp(w.lastContactAt, 'full'));
+        li.append(top, facts);
+        if (w.openIds.length) {
+          const refs = el('p', 'hx-refs');
+          refs.append(el('span', 'hint', t('남은 지시', 'Open instructions')));
+          for (const id of w.openIds.slice(0, 12)) refs.append(ref(d, id));
+          li.append(refs);
+        }
+        ul.append(li);
+      }
+      sec.append(ul);
+      sec.append(el('p', 'hint', t('상태와 마지막 연락은 서버가 기록을 불러온 시각 기준입니다. PC가 꺼져 있으면 지금과 다를 수 있습니다.',
+        'States and last contact are as of when the record was loaded. They may differ from now if a PC is offline.')));
+    }
+    out.push(sec);
+    if (d.dotWorkers.length) out.push(dotWorkersBlock(d));
+
+    const rsec = el('section', 'hx-block');
+    rsec.append(el('h3', 'hx-h3', t('검토 표시', 'Review marks')));
+    if (!d.reviewed.size) rsec.append(el('p', 'hx-none', t('검토 표시한 지시가 없습니다.', 'No instructions marked reviewed.')));
+    else {
+      const p = el('p', 'hx-refs');
+      for (const id of d.reviewed) p.append(ref(d, id));
+      rsec.append(p);
+    }
+    out.push(rsec);
+    return out;
+  }
+
+  // ---------- public ----------
+
+  window.madangHistory = Object.freeze({
+    // ctx: { request(path, payload?, controller?), approver(), expired() }
+    start(ctx) {
+      if (S.ctx === ctx) return sync();
+      S.ctx = ctx;
+      reset();
+      build();
+      sync();
+    },
+    stop() {
+      if (S.open) close(false);
+      S.ctx = null;
+      reset();
+      sync();
+    },
+    sync,
+    // Whether text typed here is not saved: language.js asks before it loads the page anew.
+    unsaved: () => [...S.notes.values()].some(n => n.text !== n.from) || S.create.open && [...createBox.querySelectorAll('input')].some(i => i.value.trim() !== ''),
+    hide: () => close(false),
+    // Whether this device may open the history (approvers only).
+    allowed: () => allowed(),
+    // Opens the list of rooms with a search, from a list that does not hold them all. Only this search counts: neither what the list was
+    // narrowed to before nor the room that was open stays over what it finds.
+    find(q) {
+      if (!allowed()) return;
+      build();
+      roomReads.drop();
+      S.detail = null;
+      S.pane = 'list';
+      S.list = { ...blankList(), dots: S.list.dots, q };
+      search.value = q;
+      for (const input of filters.querySelectorAll('input')) input.checked = input.value === 'all';
+      setNotice('');
+      show();
+    },
+    // Opens the history straight at one room, from the room view (an unconfirmed task, older messages).
+    openRoom(job) {
+      if (typeof job !== 'string' || !job || !allowed()) return false;
+      // The whole record, not only what a Dot filter of before would leave of it.
+      if (S.list.dot) Object.assign(S.list, { dot: '', offset: 0, loaded: false });
+      show();
+      openRoom(job);
+      return true;
+    }
+  });
+}

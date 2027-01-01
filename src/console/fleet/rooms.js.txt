@@ -1,0 +1,306 @@
+// The rooms sheet of one project: choosing a room and making a new one.
+function createRooms({ dom, words, read, pcs, roomlist, manage, closed, now, show, openProject, selectRoom }) {
+  const { t, create, setText, setAttr, button, sync, whenBack, fold, openDialog, roomTitle, pcTitle, theRoom, MORE_ICON, LOCK_ICON, uuid, makeSheet } = dom;
+  const { ROOM_NAME_MAX, roomNameOf, isMainName, mainNameTaken } = words;
+  const { isId, isRef } = read;
+  const { projectNames, projectTrails, hostOf, load, projectKey, projectName } = pcs;
+  const { roomInfo, namedRooms, defaultJob: defaultJobOf, canManage } = roomlist;
+  const {
+    mg, build: buildManage, paintUndo, paint: paintManage, clear: resetManage, closeMenu, foldMenu, toggleMenu, startDelete,
+    startRename, startClose, leaveManage, submitRename, undoLast
+  } = manage;
+  const { stillClosed, build: buildClosed, buildPlan, paint: paintClosed, loadClosed } = closed;
+
+  let roomsSheet = null, roomsAt = null, roomDraft = null; // roomsAt = { host, project }; roomDraft = { key, id }
+
+  function buildRooms() {
+    const s = makeSheet('fleet-rooms', true);
+    const listHead = create('h3', 'sheet-sub', t('방 고르기', 'Choose a room'));
+    listHead.id = 'fleet-rooms-list-title';
+    const list = create('ul', 'room-list');
+    list.setAttribute('aria-labelledby', listHead.id);
+    const fresh = create('div', 'room-new');
+    const label = create('label', 'field', t('새 방 이름', 'New room name'));
+    label.htmlFor = 'fleet-room-name';
+    const input = create('input', 'room-name-input');
+    Object.assign(input, { type: 'text', id: 'fleet-room-name', maxLength: ROOM_NAME_MAX, autocomplete: 'off', spellcheck: false });
+    input.placeholder = t('예) 버그 수정, 문서 정리', 'e.g. Bug fixes, Docs cleanup');
+    input.setAttribute('enterkeyhint', 'go');
+    input.setAttribute('aria-describedby', 'fleet-room-name-hint');
+    const hint = create('p', 'hint', t('파일은 함께 쓰고 대화는 방마다 따로입니다. 1–' + ROOM_NAME_MAX + '자.', 'Rooms share files; each keeps its own conversation. 1–' + ROOM_NAME_MAX + ' characters.'));
+    hint.id = 'fleet-room-name-hint';
+    fresh.append(label, input, hint);
+    const msg = create('p', 'form-msg');
+    msg.setAttribute('role', 'status');
+    msg.setAttribute('aria-live', 'polite');
+    // Undo for the last close or rename; stays until the sheet closes or another change is made.
+    const undo = create('div', 'room-undo');
+    undo.hidden = true;
+    const undoText = create('span', 'room-undo-text');
+    undoText.id = 'fleet-room-undo-text';
+    const undoBtn = button('room-undo-btn', t('되돌리기', 'Undo'), () => undoLast());
+    undoBtn.setAttribute('aria-describedby', undoText.id);
+    undo.append(undoText, undoBtn);
+    const off = create('p', 'hint room-manage-off');
+    off.hidden = true;
+    const closed = buildClosed(), plan = buildPlan();
+    s.body.append(listHead, list, undo, off, plan.box, closed.box, fresh, msg, buildManage());
+    // ‘Cancel’, not ‘Close’: this button leaves the sheet; closing a room is a separate action.
+    const cancel = button('quiet', t('취소', 'Cancel'), () => s.dialog.close());
+    const submit = create('button', 'primary', t('새 방 만들기', 'Create room'));
+    submit.type = 'submit';
+    s.foot.append(cancel, submit);
+    Object.assign(s, { list, listHead, fresh, input, msg, submit, cancel, undo, undoText, undoBtn, off, closed, plan });
+    input.addEventListener('input', () => {
+      input.removeAttribute('aria-invalid');
+      if (msg.dataset.tone !== 'ok') setText(msg, '');
+    });
+    // One form holds both the new-room name and the rename field; Enter acts on what is shown.
+    s.shell.addEventListener('submit', event => {
+      event.preventDefault();
+      if (mg.mode === 'rename') submitRename();
+      else if (mg.mode === 'list') createRoom();
+    });
+    // Escape leaves a rename or close step first; a request in flight keeps the sheet open.
+    s.dialog.addEventListener('cancel', event => {
+      if (mg.busy) {
+        event.preventDefault();
+        return;
+      }
+      if (mg.mode !== 'list') {
+        event.preventDefault();
+        leaveManage();
+      }
+    });
+    // The close event arrives later; a sheet opened again meanwhile keeps its new state.
+    s.dialog.addEventListener('close', () => {
+      if (s.dialog.open) return;
+      roomsAt = null;
+      roomDraft = null;
+      resetManage();
+      input.value = '';
+      setText(msg, '');
+      if (s.opener?.isConnected && !s.opener.closest('[hidden]')) s.opener.focus({ preventScroll: true });
+      s.opener = null;
+    });
+    return s;
+  }
+
+  function roomsNote(message, tone = 'error') {
+    roomsSheet.msg.dataset.tone = tone;
+    setText(roomsSheet.msg, message);
+  }
+
+  let rowSeq = 0;
+  // A room row: the main button opens the room; a named room has a ‘more’ button that shows
+  // rename and close right under it, the main room a lock instead.
+  function makeRoomRow() {
+    const li = create('li', 'room-row');
+    const line = create('div', 'room-line');
+    const b = button('room-pick');
+    const name = create('span', 'room-pick-name'), meta = create('span', 'room-pick-meta');
+    const go = create('span', 'project-go');
+    go.setAttribute('aria-hidden', 'true');
+    b.append(name, meta, go);
+    b.addEventListener('click', () => li.item && pickRoom(li.item));
+    const more = button('room-more');
+    more.innerHTML = MORE_ICON;
+    const actionsId = 'fleet-room-actions-' + (++rowSeq);
+    more.setAttribute('aria-expanded', 'false');
+    more.setAttribute('aria-controls', actionsId);
+    more.addEventListener('click', () => li.item && toggleMenu(li.item));
+    const lock = create('span', 'room-lock');
+    lock.innerHTML = LOCK_ICON;
+    lock.setAttribute('role', 'img');
+    const lockText = t('기본 방은 프로젝트와 함께 있으며 닫을 수 없습니다.', 'The main room belongs to the project and cannot be closed.');
+    lock.setAttribute('aria-label', lockText);
+    lock.title = lockText;
+    line.append(b, more, lock);
+    const actions = create('div', 'room-actions');
+    actions.id = actionsId;
+    actions.setAttribute('role', 'group');
+    actions.hidden = true;
+    const rename = button('room-act', t('이름 바꾸기', 'Rename'), () => li.item && startRename(li.item));
+    const close = button('room-act room-act-danger', t('방 닫기…', 'Close room…'), () => li.item && startClose(li.item));
+    const remove = button('room-act room-act-delete', t('영구 삭제…', 'Delete permanently…'), () => li.item && startDelete(li.item, 'open'));
+    actions.append(rename, close, remove);
+    actions.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu();
+      more.focus();
+    });
+    li.append(line, actions);
+    li.parts = { b, name, meta, more, lock, actions, rename, close, remove };
+    return li;
+  }
+  function updateRoomRow(li, item) {
+    li.item = item;
+    const { b, name, meta, more, lock, actions, rename, close, remove } = li.parts;
+    setText(name, item.name);
+    const bits = [];
+    if (item.isDefault) bits.push(t('처음 여는 방', 'Opens first'));
+    if (item.cli) bits.push(t('CLI가 만든 방', 'Made on the CLI'));
+    if (item.questions) bits.push(t('질문 ', 'Questions ') + item.questions);
+    if (item.current) bits.push(t('지금 보는 방', 'Current room'));
+    setText(meta, bits.join(' · '));
+    meta.hidden = !bits.length;
+    b.dataset.current = String(!!item.current);
+    const locked = !!now.opening || mg.busy;
+    if (b.disabled !== locked) b.disabled = locked;
+    setAttr(b, 'aria-current', item.current ? 'true' : null);
+    setAttr(b, 'aria-label', t(item.name + ' 열기', 'Open ' + item.name) + (bits.length ? ' · ' + bits.join(' · ') : '') +
+      (item.isDefault ? t(' · 닫을 수 없는 방', ' · cannot be closed') : ''));
+    const manage = !item.isDefault && canManage();
+    const open = manage && mg.menu === item.job;
+    more.hidden = !manage;
+    lock.hidden = !item.isDefault;
+    if (more.disabled !== locked) more.disabled = locked;
+    setAttr(more, 'aria-expanded', String(open));
+    setAttr(more, 'aria-label', t(theRoom(item.name) + ' 관리 · 이름 바꾸기, 방 닫기, 영구 삭제', 'Manage ' + theRoom(item.name) + ' · rename, close, delete'));
+    setAttr(more, 'title', t('방 관리', 'Manage room'));
+    actions.hidden = !open;
+    setAttr(actions, 'aria-label', t(theRoom(item.name) + ' 관리', 'Manage ' + theRoom(item.name)));
+    rename.disabled = close.disabled = remove.disabled = locked;
+    setAttr(rename, 'aria-label', t(theRoom(item.name) + ' 이름 바꾸기', 'Rename ' + theRoom(item.name)));
+    setAttr(close, 'aria-label', t(theRoom(item.name) + ' 닫기', 'Close ' + theRoom(item.name)));
+    setAttr(remove, 'aria-label', t(theRoom(item.name) + ' 영구 삭제', 'Delete ' + theRoom(item.name) + ' permanently'));
+  }
+
+  function paintRooms() {
+    const s = roomsSheet, at = roomsAt;
+    if (!s || !at) return;
+    const { host, project } = at;
+    setText(s.title, t(project.name + '의 방', 'Rooms in ' + project.name));
+    const trail = project.folder ? project.trail || projectTrails.get(projectKey(host.id, project.id)) || '' : '';
+    setText(s.lede, host.title + (host.online ? '' : t(' · 오프라인', ' · offline')) + (trail ? ' · ' + trail + ' › ' + project.name : ''));
+    const named = namedRooms(host.id, project.id);
+    const defaultJob = defaultJobOf(host.id, project.id);
+    const items = [
+      { key: '\u0000default', name: roomTitle(''), isDefault: true, questions: roomInfo.get(defaultJob)?.questions || 0, current: !!defaultJob && now.room?.job === defaultJob },
+      ...named.map(r => ({ ...r, current: now.room?.job === r.job }))
+    ];
+    foldMenu(named);
+    sync(s.list, items, makeRoomRow, updateRoomRow);
+    const busy = !!now.opening || mg.busy;
+    s.input.disabled = busy;
+    s.submit.disabled = busy;
+    setAttr(s.submit, 'aria-busy', now.opening.includes('\u0000') ? 'true' : null);
+    setText(s.submit, now.opening.includes('\u0000') ? t('만드는 중…', 'Creating…') : t('새 방 만들기', 'Create room'));
+    // Room list or one manage step at a time; the step has its own buttons. A device that may only view makes no room.
+    const listing = mg.mode === 'list';
+    s.listHead.hidden = s.list.hidden = !listing;
+    s.fresh.hidden = s.foot.hidden = !listing || window.madangAccess === 'view';
+    s.close.disabled = s.cancel.disabled = mg.busy;
+    const manage = canManage();
+    setText(s.off, manage || !(named.length || stillClosed().length) ? '' : t('방 이름 바꾸기, 닫기와 삭제는 ‘작업 지시와 승인’ 권한이 있는 기기에서 할 수 있습니다.',
+      'Renaming, closing and deleting rooms needs a device with ‘Assign and approve’ access.'));
+    s.off.hidden = !listing || !s.off.textContent;
+    paintUndo();
+    paintClosed();
+    paintManage();
+  }
+
+  function repaintRooms() { if (roomsSheet?.dialog.open) paintRooms(); }
+  function closeRooms() { if (roomsSheet?.dialog.open) roomsSheet.dialog.close(); }
+  const roomsOpener = () => roomsSheet?.opener || null;
+  // note: a line shown on opening (a folder just created or chosen); then the main room gets focus.
+  // focusJob: a named room whose ‘more’ button gets focus instead (opened to manage rooms).
+  function openRooms(host, project, opener, note = '', focusJob = '') {
+    if (!now.ctx || now.opening || openDialog()) return false;
+    roomsSheet ||= buildRooms();
+    roomsAt = { host, project };
+    roomDraft = null;
+    resetManage();
+    roomsSheet.opener = opener || null;
+    roomsSheet.input.value = '';
+    roomsSheet.input.removeAttribute('aria-invalid');
+    roomsNote(note, 'ok');
+    paintRooms();
+    roomsSheet.dialog.showModal();
+    loadClosed();
+    const row = focusJob && rowOf(focusJob);
+    if (row && !row.parts.more.hidden) row.parts.more.focus();
+    // With no named room yet the likely next step is naming one; otherwise the list comes first.
+    else if (note || focusJob || roomsSheet.fresh.hidden || namedRooms(host.id, project.id).length) roomsSheet.list.querySelector('button')?.focus();
+    else roomsSheet.input.focus();
+    return true;
+  }
+
+  // Opens the rooms sheet of the project on screen, ready to rename or close its rooms; with no
+  // project yet it shows the project chooser. Resolves to true when the sheet is open. A caller
+  // that has its own dialog open closes it first: one modal at a time.
+  async function manageRooms(opener) {
+    if (!now.ctx) return false;
+    if (roomsSheet?.dialog.open) {
+      roomsSheet.list.querySelector('button')?.focus();
+      return true;
+    }
+    if (openDialog() || now.opening) return false;
+    const here = now.room;
+    if (!here || !isId(here.hostId) || !isRef(here.projectId)) {
+      show();
+      now.ctx.tell(here?.cli ? t('CLI가 만든 방입니다. 프로젝트에 연결하면 이름을 바꾸거나 닫을 수 있습니다.', 'This room was made on the CLI. Connect it to a project to rename or close it.')
+        : t('프로젝트를 고르세요. 프로젝트 옆 ‘방’에서 방 이름을 바꾸거나 닫을 수 있습니다.', 'Choose a project. Its ‘Rooms’ button lets you rename or close rooms.'));
+      return false;
+    }
+    const mine = now.ctx;
+    if (now.state !== 'ready') await load();
+    if (now.ctx !== mine || openDialog() || now.opening) return false;
+    const host = hostOf(here.hostId) || { id: here.hostId, name: here.hostId, title: pcTitle(here.hostId), online: false, projects: [] };
+    const key = projectKey(here.hostId, here.projectId);
+    const project = host.projects.find(p => p.id === here.projectId)
+      || { id: here.projectId, name: projectName(here.hostId, here.projectId) || t('목록에 없는 프로젝트', 'Project no longer listed'), folder: projectNames.has(key), trail: projectTrails.get(key) || '' };
+    return openRooms(host, project, opener || document.activeElement, '', roomNameOf(here.roomName) ? here.job : '');
+  }
+
+  async function pickRoom(item) {
+    if (!roomsAt || mg.busy) return;
+    const { host, project } = roomsAt;
+    if (item.isDefault) {
+      const result = await openProject(host, project);
+      if (!result.ok && result.message && roomsSheet.dialog.open) roomsNote(result.message);
+      return;
+    }
+    const problem = selectRoom(item.job);
+    if (problem) roomsNote(problem);
+  }
+
+  async function createRoom() {
+    if (!roomsAt || now.opening || mg.busy) return;
+    const { host, project } = roomsAt;
+    const s = roomsSheet;
+    const name = roomNameOf(s.input.value);
+    const invalid = message => {
+      s.input.setAttribute('aria-invalid', 'true');
+      roomsNote(message);
+      s.input.focus();
+    };
+    if (!name) return invalid(t('새 방 이름을 입력하세요.', 'Enter a name for the new room.'));
+    if (s.input.value.trim().replace(/\s+/g, ' ').length > ROOM_NAME_MAX) return invalid(t('방 이름은 ' + ROOM_NAME_MAX + '자까지 쓸 수 있습니다.', 'Room names can be up to ' + ROOM_NAME_MAX + ' characters.'));
+    if (isMainName(name)) return invalid(mainNameTaken());
+    const same = namedRooms(host.id, project.id).find(r => fold(r.name) === fold(name));
+    if (same) return invalid(t(theRoom(same.name) + '이 이미 있습니다. 목록에서 고르거나 다른 이름을 쓰세요.', 'Room ‘' + same.name + '’ already exists. Choose it from the list or use another name.'));
+    // A retry of the same name reuses its request id, so a lost answer never makes a second room.
+    const key = projectKey(host.id, project.id) + '\u0000' + name;
+    if (roomDraft?.key !== key) roomDraft = { key, id: uuid() };
+    roomsNote(t(theRoom(name) + '을 만드는 중입니다…', 'Creating ' + theRoom(name) + '…'), 'ok');
+    const back = whenBack(), result = await openProject(host, project, { roomName: name, requestId: roomDraft.id });
+    if (result.ok) roomDraft = null;
+    else if (s.dialog.open) {
+      roomsNote(result.message || t('방을 만들지 못했습니다. 잠시 후 다시 시도하세요.', 'Could not create the room. Wait a moment and try again.'));
+      back(s.input, false);
+    }
+  }
+  const rowOf = job => (roomsSheet && Array.from(roomsSheet.list.children).find(li => li.item?.job === job)) || null;
+  function expiredInSheet(mine) {
+    closeRooms();
+    mine.expired();
+  }
+
+  return {
+    get roomsSheet() { return roomsSheet; }, get roomsAt() { return roomsAt; }, roomsNote, paint: paintRooms,
+    repaint: repaintRooms, close: closeRooms, opener: roomsOpener, openRooms, manageRooms, rowOf, expiredInSheet
+  };
+}

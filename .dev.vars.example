@@ -1,0 +1,8 @@
+# Local settings for `wrangler dev` and the end-to-end test. Copy to .dev.vars and set your own values.
+# .dev.vars is not tracked. Never put production secrets here.
+OWNER_PASSPHRASE=<local-passphrase>
+PC_KEY=<local-key-of-at-least-32-characters>
+PUBLIC_ORIGIN=http://localhost:8787
+DEV_MODE=1
+DCR_ENABLED=1
+DOT_LABELS=

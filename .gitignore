@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+.dev.vars
+.*.log
+.wake-nonce
+archive/
+.*.out
+wrangler.local.json
+.wrangler.merged.json*
+install.local.json

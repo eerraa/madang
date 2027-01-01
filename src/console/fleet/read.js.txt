@@ -1,0 +1,89 @@
+// What the server sends about PCs, projects and presets, checked and brought into one shape before anything is shown.
+function createRead({ dom, words }) {
+  const { t, collator, text, list, projectTitle, pcTitle } = dom;
+  const { isEffort, isWorkspace, workspaceName, effortLabel, sortEfforts } = words;
+
+  const ID = /^[a-z][a-z0-9_-]{0,31}$/;
+  const MODEL = /^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,119}$/;
+  const MAX_PRESETS = 64;
+  const isId = value => typeof value === 'string' && ID.test(value);
+  const isModel = value => typeof value === 'string' && MODEL.test(value);
+  // Project ids from the PC: configured ids, or opaque folder ids from browsing. Never shown as paths.
+  const isRef = value => typeof value === 'string' && value.length > 0 && value.length <= 512;
+
+  function readProvider(p) {
+    const kind = text(p.host, 16);
+    // persistent is a Codex-only level; never offer it for another tool even if a host lists it.
+    const level = e => isEffort(e) && (e !== 'persistent' || kind === 'codex');
+    // Per-model levels from the PC (manual overrides merged with discovery). A Map keyed by valid
+    // model ids only, so no host-sent key can reach an object prototype. [] = tool default only.
+    const modelEfforts = new Map();
+    const raw = p.modelEfforts;
+    if (raw && typeof raw === 'object' && !Array.isArray(raw))
+      for (const [id, levels] of Object.entries(raw).slice(0, 512))
+        if (isModel(id) && Array.isArray(levels) && modelEfforts.size < 128) modelEfforts.set(id, sortEfforts(levels.filter(level)));
+    return {
+      key: p.id, id: p.id, name: text(p.name, 80) || p.id, kind,
+      models: [...new Set(list(p.models).filter(isModel))].slice(0, 64),
+      efforts: sortEfforts(list(p.efforts).filter(level)),
+      modelEfforts,
+      model: isModel(p.model) ? p.model : '',
+      defaultModel: isModel(p.defaultModel) ? p.defaultModel : '',
+      effort: level(p.effort) ? p.effort : '',
+      available: p.available !== false
+    };
+  }
+  // Levels offered for a model: the chosen model, else the PC default model, else the tool's own
+  // default model; its per-model list when the PC knows one, otherwise the tool-wide list.
+  function effortsFor(provider, model) {
+    if (!provider) return [];
+    const id = model || provider.model || provider.defaultModel;
+    return id && provider.modelEfforts.has(id) ? provider.modelEfforts.get(id) : provider.efforts;
+  }
+  // An empty effort runs the PC default level when the model supports it, otherwise the tool's own.
+  function defaultEffort(provider, efforts) {
+    if (!provider) return t('PC 기본값', 'PC default');
+    if (provider.effort && efforts.includes(provider.effort)) return t('PC 기본값 · ', 'PC default · ') + effortLabel(provider.effort);
+    return provider.effort
+      ? t('도구 기본값 (PC 기본값 ' + effortLabel(provider.effort) + ' 미지원)', 'Tool default (PC default ' + effortLabel(provider.effort) + ' not supported)')
+      : t('도구 기본값', 'Tool default');
+  }
+  function unique(values, key) {
+    const seen = new Set();
+    return values.filter(v => v && isId(v[key]) && !seen.has(v[key]) && seen.add(v[key]));
+  }
+  // Closed and deleted (auto-discovered) projects may carry opaque folder ids, so any ref is kept.
+  function readProjectRefs(value, skip) {
+    const seen = new Set(skip);
+    return list(value).filter(p => p && isRef(p.id) && !seen.has(p.id) && seen.add(p.id))
+      .slice(0, 400).map(p => ({ id: p.id, name: projectTitle(text(p.name, 120) || p.id) }));
+  }
+  function readHosts(value) {
+    return unique(list(value), 'hostId').map(h => {
+      const projects = unique(list(h.projects), 'id').slice(0, 400).map(p => ({ id: p.id, name: isWorkspace(p.id) ? workspaceName() : projectTitle(text(p.name, 120) || p.id), noPc: p.noPc === true }));
+      const closedProjects = readProjectRefs(h.closedProjects, projects.map(p => p.id)), name = text(h.name, 80) || h.hostId;
+      return {
+        key: h.hostId, id: h.hostId, name, title: pcTitle(name),
+        online: h.online === true, permission: h.permission,
+        providers: unique(list(h.providers), 'id').slice(0, 16).map(readProvider),
+        projects, closedProjects,
+        // Deleted auto-discovered folders: offered only inside ‘Add project’, never as cards.
+        excludedProjects: readProjectRefs(h.excludedProjects, projects.concat(closedProjects).map(p => p.id))
+      };
+    }).sort((a, b) => (b.online - a.online) || collator.compare(a.name, b.name));
+  }
+  function readPresets(value) {
+    return unique(list(value), 'id').filter(p => isId(p.hostId) && isId(p.providerId)).slice(0, MAX_PRESETS)
+      .map(p => ({
+        id: p.id, name: text(p.name, 60) || p.id, hostId: p.hostId, providerId: p.providerId,
+        model: isModel(p.model) ? p.model : '', effort: isEffort(p.effort) ? p.effort : ''
+      }));
+  }
+  const tally = value => Number.isSafeInteger(value) && value > 0 ? value : 0;
+  function whenOf(value) {
+    const ms = typeof value === 'number' ? (value < 1e12 ? value * 1000 : value) : typeof value === 'string' ? Date.parse(value) : NaN;
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+
+  return { ID, MAX_PRESETS, isId, isModel, isRef, effortsFor, defaultEffort, readHosts, readPresets, tally, whenOf };
+}
